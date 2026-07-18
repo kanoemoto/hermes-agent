@@ -51,7 +51,6 @@ export interface CreateFleetAgent {
 export interface ImportFleetAgent
   extends Omit<CreateFleetAgent, "telegram_token"> {
   container_name: string;
-  data_host_path: string;
 }
 
 export function createRefreshGate(): {

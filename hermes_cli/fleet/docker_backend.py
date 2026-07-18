@@ -61,6 +61,16 @@ class DockerEngineBackend:
             "name": str(body.get("Name", "")).lstrip("/") or name,
             "status": body.get("State", {}).get("Status", "unknown"),
             "labels": body.get("Config", {}).get("Labels") or {},
+            "mounts": [
+                {
+                    "type": str(mount.get("Type", "")),
+                    "source": str(mount.get("Source", "")),
+                    "destination": str(mount.get("Destination", "")),
+                    "mode": str(mount.get("Mode", "")),
+                    "rw": bool(mount.get("RW", False)),
+                }
+                for mount in body.get("Mounts") or []
+            ],
         }
 
     def create(
@@ -98,7 +108,7 @@ class DockerEngineBackend:
         )
         payload = {
             "Image": self.image,
-            "Cmd": ["sleep", "infinity"],
+            "Cmd": ["gateway", "run"],
             "Env": env,
             "Labels": {
                 FLEET_LABEL: "true",

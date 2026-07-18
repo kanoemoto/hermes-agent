@@ -9,6 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 AgentTemplate = Literal["general", "wiki-writer", "read-only-researcher"]
 CredentialPolicy = Literal["shared", "override"]
 MountMode = Literal["ro", "rw", "none"]
+ModelProvider = Literal["openrouter", "openai", "anthropic", "openai-codex"]
 
 
 class CreateAgentRequest(BaseModel):
@@ -19,7 +20,7 @@ class CreateAgentRequest(BaseModel):
     template: AgentTemplate
     telegram_token: str = Field(min_length=8, max_length=256, repr=False)
     credential_policy: CredentialPolicy = "shared"
-    provider: str = Field(min_length=1, max_length=80)
+    provider: ModelProvider
     model: str = Field(min_length=1, max_length=160)
     mounts: dict[str, MountMode] = Field(default_factory=dict)
     cpu_limit: float = Field(default=1.0, ge=0.25, le=4.0)
@@ -41,9 +42,8 @@ class ImportAgentRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     template: AgentTemplate
     container_name: str = Field(min_length=1, max_length=128)
-    data_host_path: str = Field(min_length=1, max_length=1024)
     credential_policy: CredentialPolicy = "shared"
-    provider: str = Field(min_length=1, max_length=80)
+    provider: ModelProvider
     model: str = Field(min_length=1, max_length=160)
     mounts: dict[str, MountMode] = Field(default_factory=dict)
     cpu_limit: float = Field(default=1.0, ge=0.25, le=4.0)
@@ -59,7 +59,7 @@ class AgentManifest(BaseModel):
     template: AgentTemplate
     container_name: str
     credential_policy: CredentialPolicy
-    provider: str
+    provider: ModelProvider
     model: str
     mounts: dict[str, MountMode]
     cpu_limit: float

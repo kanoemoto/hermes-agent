@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 from fastapi.testclient import TestClient
+import httpx
+import pytest
 
 
 class FakeManager:
@@ -47,3 +49,23 @@ def test_supervisor_health_does_not_expose_environment():
 
     assert body == {"ok": True, "service": "hermes-fleet-supervisor"}
 
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx.ReadTimeout("slow"),
+        httpx.WriteError("broken"),
+        httpx.RemoteProtocolError("bad protocol"),
+    ],
+)
+async def test_supervisor_client_maps_transport_failures_to_503(monkeypatch, error):
+    from hermes_cli.fleet.client import SupervisorClient, SupervisorError
+
+    async def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(httpx.AsyncClient, "request", fail)
+    with pytest.raises(SupervisorError) as caught:
+        await SupervisorClient().request("GET", "/health")
+    assert caught.value.status_code == 503

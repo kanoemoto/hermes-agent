@@ -189,7 +189,6 @@ def test_existing_agent_import_and_adopt_are_explicit_operations():
         "name": "Wiki Writer",
         "template": "wiki-writer",
         "container_name": "hermes",
-        "data_host_path": "/home/hermes/.hermes",
         "credential_policy": "shared",
         "provider": "openai-codex",
         "model": "gpt-5.4",

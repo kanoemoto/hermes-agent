@@ -34,6 +34,10 @@ ci` can otherwise leave files that the host user cannot update:
 test "$(stat -c %u package-lock.json)" = "$(id -u)"
 ```
 
+The same UID must own the Fleet state bind. Set `HERMES_UID`/`HERMES_GID`
+(or `PUID`/`PGID`) to that host owner; do not use a Compose `user:` override,
+because the image aligns its internal `hermes` account during preflight.
+
 Run the focused Python suite:
 
 ```bash

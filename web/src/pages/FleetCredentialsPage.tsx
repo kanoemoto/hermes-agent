@@ -8,7 +8,7 @@ import { Label } from "@nous-research/ui/ui/components/label";
 import { H2 } from "@nous-research/ui/ui/components/typography/h2";
 import { api } from "@/lib/api";
 
-const API_PROVIDERS = ["openrouter", "openai", "anthropic", "exa"] as const;
+const API_PROVIDERS = ["openrouter", "openai", "anthropic"] as const;
 
 export default function FleetCredentialsPage() {
   const [configured, setConfigured] = useState<Set<string>>(new Set());

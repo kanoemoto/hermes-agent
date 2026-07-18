@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 
 
 class FakeDocker:
@@ -109,6 +110,20 @@ def test_create_agent_writes_private_state_without_returning_token(manager):
     assert (agent_dir / "secrets.env").stat().st_mode & 0o777 == 0o600
     assert (agent_dir / "data").stat().st_mode & 0o777 == 0o700
     assert docker.actions == [("create", "hermes-research")]
+    config = yaml.safe_load((agent_dir / "data" / "config.yaml").read_text())
+    assert config["model"] == {
+        "provider": "openai-codex",
+        "default": "gpt-5.4",
+    }
+
+
+def test_create_request_rejects_search_only_or_unknown_model_provider():
+    from pydantic import ValidationError
+
+    with pytest.raises(ValidationError, match="provider"):
+        _request(provider="exa")
+    with pytest.raises(ValidationError, match="provider"):
+        _request(provider="unknown")
 
 
 def test_duplicate_telegram_token_is_rejected(manager):
@@ -266,6 +281,13 @@ def test_discover_existing_agent_keeps_external_data_path_and_requires_adoption(
             "com.docker.compose.project": "ai-agents",
             "com.docker.compose.service": "hermes",
         },
+        "mounts": [
+            {
+                "type": "bind",
+                "source": "/home/hermes/.hermes",
+                "destination": "/opt/data",
+            }
+        ],
     }
 
     summary = fleet.import_existing(
@@ -274,7 +296,6 @@ def test_discover_existing_agent_keeps_external_data_path_and_requires_adoption(
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            data_host_path="/home/hermes/.hermes",
             credential_policy="shared",
             provider="openai-codex",
             model="gpt-5.4",
@@ -300,6 +321,7 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
         "name": "hermes",
         "status": "exited",
         "labels": {"com.docker.compose.project": "ai-agents"},
+        "mounts": [{"type": "bind", "source": "/home/hermes/.hermes", "destination": "/opt/data"}],
     }
     fleet.import_existing(
         ImportAgentRequest(
@@ -307,7 +329,6 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            data_host_path="/home/hermes/.hermes",
             credential_policy="shared",
             provider="openai-codex",
             model="gpt-5.4",
@@ -334,6 +355,7 @@ def test_adopt_failure_restores_original_container_and_discovered_manifest(manag
         "name": "hermes",
         "status": "exited",
         "labels": {"com.docker.compose.project": "ai-agents"},
+        "mounts": [{"type": "bind", "source": "/home/hermes/.hermes", "destination": "/opt/data"}],
     }
     docker.containers["hermes"] = original.copy()
     fleet.import_existing(
@@ -342,7 +364,6 @@ def test_adopt_failure_restores_original_container_and_discovered_manifest(manag
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            data_host_path="/home/hermes/.hermes",
             credential_policy="shared",
             provider="openai-codex",
             model="gpt-5.4",
@@ -387,6 +408,49 @@ def test_create_removes_container_when_final_manifest_write_fails(manager, monke
     assert "hermes-research" not in docker.containers
 
 
+def test_import_derives_data_path_and_rejects_unsafe_or_ambiguous_mount(manager):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    base = {
+        "name": "hermes",
+        "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+    }
+    request = ImportAgentRequest(
+        id="wiki", name="Wiki", template="wiki-writer", container_name="hermes",
+        provider="openai-codex", model="gpt-5.4",
+    )
+    for mounts in (
+        [],
+        [{"type": "volume", "source": "data", "destination": "/opt/data"}],
+        [
+            {"type": "bind", "source": "/safe/a", "destination": "/opt/data"},
+            {"type": "bind", "source": "/safe/b", "destination": "/opt/data"},
+        ],
+        [{"type": "bind", "source": "/", "destination": "/opt/data"}],
+        [{"type": "bind", "source": "/etc", "destination": "/opt/data"}],
+    ):
+        docker.containers["hermes"] = {**base, "mounts": mounts}
+        with pytest.raises(ValueError, match="/opt/data"):
+            fleet.import_existing(request)
+
+
+def test_logs_redact_all_stored_credentials_and_substrings(manager):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    fleet.set_shared_credential("openrouter", "provider-secret-sentinel")
+    docker.logs = lambda *args, **kwargs: [
+        "token=123456:secret-token",
+        "prefix-provider-secret-sentinel-suffix",
+    ]
+
+    assert fleet.logs("research") == [
+        "token=[REDACTED]",
+        "prefix-[REDACTED]-suffix",
+    ]
+
+
 def test_create_removes_container_when_docker_create_partially_fails(manager):
     fleet, docker = manager
     real_create = docker.create
@@ -413,6 +477,7 @@ def test_adopt_manifest_write_failure_restores_original_container(
         "name": "hermes",
         "status": "exited",
         "labels": {"com.docker.compose.project": "ai-agents"},
+        "mounts": [{"type": "bind", "source": "/home/hermes/.hermes", "destination": "/opt/data"}],
     }
     docker.containers["hermes"] = original.copy()
     fleet.import_existing(
@@ -421,7 +486,6 @@ def test_adopt_manifest_write_failure_restores_original_container(
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            data_host_path="/home/hermes/.hermes",
             credential_policy="shared",
             provider="openai-codex",
             model="gpt-5.4",
@@ -452,6 +516,7 @@ def test_adopt_backup_removal_failure_restores_original_container(manager):
         "name": "hermes",
         "status": "exited",
         "labels": {"com.docker.compose.project": "ai-agents"},
+        "mounts": [{"type": "bind", "source": "/home/hermes/.hermes", "destination": "/opt/data"}],
     }
     docker.containers["hermes"] = original.copy()
     fleet.import_existing(
@@ -460,7 +525,6 @@ def test_adopt_backup_removal_failure_restores_original_container(manager):
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            data_host_path="/home/hermes/.hermes",
             credential_policy="shared",
             provider="openai-codex",
             model="gpt-5.4",

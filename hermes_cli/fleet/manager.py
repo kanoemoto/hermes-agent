@@ -86,6 +86,7 @@ class FleetManager:
                 f"TELEGRAM_BOT_TOKEN={request.telegram_token}\n",
                 mode=0o600,
             )
+            self._write_runtime_config(data_dir, request.provider, request.model)
             manifest = AgentManifest(
                 **request.model_dump(exclude={"telegram_token"}),
                 container_name=container_name,
@@ -123,6 +124,7 @@ class FleetManager:
         labels = (info or {}).get("labels") or {}
         if labels.get("com.docker.compose.project") != "ai-agents":
             raise PermissionError("existing container is not in ai-agents project")
+        data_host_path = self._data_bind_source(info)
         environment = self.docker.environment(request.container_name)
         token = environment.get("TELEGRAM_BOT_TOKEN", "")
         telegram = self.telegram_validator(token)
@@ -144,6 +146,7 @@ class FleetManager:
         )
         manifest = AgentManifest(
             **request.model_dump(),
+            data_host_path=str(data_host_path),
             telegram_bot_id=str(telegram["bot_id"]),
             telegram_username=str(telegram["username"]),
             status="discovered",
@@ -274,7 +277,9 @@ class FleetManager:
     def logs(self, agent_id: str, tail: int = 200) -> list[str]:
         manifest = self._load_manifest(self.agents_dir / agent_id)
         self._require_managed_container(manifest)
-        return self.docker.logs(manifest.container_name, max(1, min(tail, 2000)))
+        lines = self.docker.logs(manifest.container_name, max(1, min(tail, 2000)))
+        secrets = self._stored_secrets(self.agents_dir / agent_id)
+        return [self._redact(line, secrets) for line in lines]
 
     def list_shared_credentials(self) -> list[dict[str, Any]]:
         configured = [
@@ -386,6 +391,76 @@ class FleetManager:
             source.read_text(encoding="utf-8"),
             mode=0o600,
         )
+
+    def _write_runtime_config(
+        self, data_dir: Path, provider: str, model: str
+    ) -> None:
+        config_file = data_dir / "config.yaml"
+        config: dict[str, Any] = {}
+        if config_file.exists():
+            loaded = yaml.safe_load(config_file.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                config = loaded
+        config["model"] = {"provider": provider, "default": model}
+        self._atomic_write(
+            config_file,
+            yaml.safe_dump(config, sort_keys=False, allow_unicode=True),
+            mode=0o600,
+        )
+
+    @staticmethod
+    def _data_bind_source(info: dict[str, Any] | None) -> Path:
+        mounts = [
+            mount
+            for mount in (info or {}).get("mounts") or []
+            if mount.get("destination") == "/opt/data"
+        ]
+        if len(mounts) != 1 or mounts[0].get("type") != "bind":
+            raise ValueError(
+                "existing container must have exactly one bind mount at /opt/data"
+            )
+        raw = str(mounts[0].get("source") or "")
+        source = Path(raw)
+        if not source.is_absolute() or source != Path(os.path.normpath(raw)):
+            raise ValueError("/opt/data bind source must be an absolute canonical path")
+        resolved = source.resolve(strict=False)
+        if source.exists() and resolved != source:
+            raise ValueError("/opt/data bind source must not traverse symlinks")
+        protected = (Path("/boot"), Path("/dev"), Path("/etc"), Path("/proc"),
+                     Path("/root"), Path("/run"), Path("/sys"), Path("/usr"), Path("/var"))
+        if resolved == Path("/") or any(
+            resolved == path or path in resolved.parents for path in protected
+        ):
+            raise ValueError("/opt/data bind source is an unsafe system path")
+        return resolved
+
+    def _stored_secrets(self, agent_dir: Path) -> tuple[str, ...]:
+        values = list(self._parse_env_file(agent_dir / "secrets.env").values())
+        auth_file = agent_dir / "data" / ".codex" / "auth.json"
+        if auth_file.exists():
+            try:
+                payload = json.loads(auth_file.read_text(encoding="utf-8"))
+                self._collect_string_values(payload, values)
+            except (OSError, json.JSONDecodeError):
+                pass
+        return tuple(sorted((value for value in values if value), key=len, reverse=True))
+
+    @classmethod
+    def _collect_string_values(cls, value: Any, output: list[str]) -> None:
+        if isinstance(value, dict):
+            for item in value.values():
+                cls._collect_string_values(item, output)
+        elif isinstance(value, list):
+            for item in value:
+                cls._collect_string_values(item, output)
+        elif isinstance(value, str):
+            output.append(value)
+
+    @staticmethod
+    def _redact(value: str, secrets: tuple[str, ...]) -> str:
+        for secret in secrets:
+            value = value.replace(secret, "[REDACTED]")
+        return value
 
     def _write_manifest(self, agent_dir: Path, manifest: AgentManifest) -> None:
         payload = yaml.safe_dump(

@@ -54,6 +54,7 @@ def test_create_container_uses_fixed_image_labels_limits_and_allowed_mounts(tmp_
     create_request = captured[0]
     body = json.loads(create_request.content)
     assert body["Image"] == "ai-agents/hermes:fleet-console-v1"
+    assert body["Cmd"] == ["gateway", "run"]
     assert body["Labels"]["com.openai.hermes.fleet"] == "true"
     assert body["HostConfig"]["Memory"] == 1024 * 1024 * 1024
     assert body["HostConfig"]["NanoCpus"] == 1_000_000_000
@@ -77,6 +78,15 @@ def test_inspect_normalizes_engine_response():
                         "com.openai.hermes.agent-id": "wiki",
                     }
                 },
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": "/home/hermes/.hermes",
+                        "Destination": "/opt/data",
+                        "Mode": "rw",
+                        "RW": True,
+                    }
+                ],
             },
         )
 
@@ -94,5 +104,13 @@ def test_inspect_normalizes_engine_response():
             "com.openai.hermes.fleet": "true",
             "com.openai.hermes.agent-id": "wiki",
         },
+        "mounts": [
+            {
+                "type": "bind",
+                "source": "/home/hermes/.hermes",
+                "destination": "/opt/data",
+                "mode": "rw",
+                "rw": True,
+            }
+        ],
     }
-

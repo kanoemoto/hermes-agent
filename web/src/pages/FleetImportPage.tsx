@@ -14,7 +14,6 @@ const PRESETS: Record<"hermes" | "hermes-localbot", ImportFleetAgent> = {
     name: "Wiki Writer",
     template: "wiki-writer",
     container_name: "hermes",
-    data_host_path: "/home/hermes/.hermes",
     credential_policy: "shared",
     provider: "openai-codex",
     model: "gpt-5.4",
@@ -27,7 +26,6 @@ const PRESETS: Record<"hermes" | "hermes-localbot", ImportFleetAgent> = {
     name: "Local Reader",
     template: "read-only-researcher",
     container_name: "hermes-localbot",
-    data_host_path: "/home/hermes/.hermes-localbot",
     credential_policy: "shared",
     provider: "openai-codex",
     model: "gpt-5.4",
@@ -58,7 +56,7 @@ export default function FleetImportPage() {
     <div className="mx-auto w-full max-w-3xl space-y-6 p-4">
       <div className="flex items-center justify-between"><div><H2>Import existing agent</H2><p className="text-sm text-muted-foreground">Discovery does not stop or recreate the running container.</p></div><Button ghost onClick={() => navigate("/fleet")}>Cancel</Button></div>
       <div className="flex gap-2"><Button ghost onClick={() => setDraft(PRESETS.hermes)}>Wiki Writer preset</Button><Button ghost onClick={() => setDraft(PRESETS["hermes-localbot"])}>Local Reader preset</Button></div>
-      <Card><CardContent className="grid gap-4 py-5 md:grid-cols-2"><div><Label>Agent ID</Label><Input value={draft.id} onChange={(e) => setDraft({ ...draft, id: e.target.value })} /></div><div><Label>Display name</Label><Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></div><div><Label>Container name</Label><Input value={draft.container_name} onChange={(e) => setDraft({ ...draft, container_name: e.target.value })} /></div><div><Label>Existing data path</Label><Input value={draft.data_host_path} onChange={(e) => setDraft({ ...draft, data_host_path: e.target.value })} /></div><div><Label>Provider</Label><Input value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} /></div><div><Label>Model</Label><Input value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} /></div></CardContent></Card>
+      <Card><CardContent className="grid gap-4 py-5 md:grid-cols-2"><div><Label>Agent ID</Label><Input value={draft.id} onChange={(e) => setDraft({ ...draft, id: e.target.value })} /></div><div><Label>Display name</Label><Input value={draft.name} onChange={(e) => setDraft({ ...draft, name: e.target.value })} /></div><div><Label>Container name</Label><Input value={draft.container_name} onChange={(e) => setDraft({ ...draft, container_name: e.target.value })} /></div><div><Label>Provider</Label><Input value={draft.provider} onChange={(e) => setDraft({ ...draft, provider: e.target.value })} /></div><div><Label>Model</Label><Input value={draft.model} onChange={(e) => setDraft({ ...draft, model: e.target.value })} /></div></CardContent></Card>
       <Card><CardContent className="space-y-3 py-5"><p className="text-sm">The Supervisor reads the existing container's Telegram credential internally, validates it, and stores a private Fleet copy. No token is returned to the browser.</p><p className="text-xs text-muted-foreground">After discovery, stop the agent during an idle window and use Adopt from its detail page to recreate it with Fleet labels while keeping the same data path.</p><Button disabled={busy} onClick={() => void submit()}>{busy ? "Discovering…" : "Discover agent"}</Button></CardContent></Card>
       {error && <div className="text-sm text-destructive">{error}</div>}
     </div>

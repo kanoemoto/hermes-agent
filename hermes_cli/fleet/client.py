@@ -37,7 +37,7 @@ class SupervisorClient:
                 timeout=30.0,
             ) as client:
                 response = await client.request(method, path, json=json)
-        except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+        except (httpx.TimeoutException, httpx.TransportError, httpx.ProtocolError) as exc:
             raise SupervisorError(503, "Fleet Supervisor is unavailable") from exc
         if response.is_error:
             try:
