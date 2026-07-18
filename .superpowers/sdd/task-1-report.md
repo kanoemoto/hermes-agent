@@ -347,3 +347,26 @@ tests/hermes_cli/test_fleet_api.py::test_supervisor_error_detail_does_not_echo_c
 
 Both warnings are the previously documented inability to write
 `.pytest_cache`; collection and execution completed successfully.
+
+## Critical Restore Ownership Follow-up
+
+Restore failure cleanup now removes a same-name container only when it has
+both the Fleet ownership label and the exact agent-id label from the
+quarantined manifest. The ownership predicate is shared by create, adopt,
+restore, and lifecycle ownership checks.
+
+Commit:
+
+```text
+7ea78a6 fix: guard restore cleanup by fleet ownership
+```
+
+Fresh verification:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q tests/hermes_cli/test_fleet_core.py
+..................                                                       [100%]
+18 passed, 1 warning in 0.42s
+```
+
+The warning is the previously documented `.pytest_cache` permissions warning.
