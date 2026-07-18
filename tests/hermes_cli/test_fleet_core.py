@@ -30,13 +30,23 @@ class FakeDocker:
 
     def action(self, name: str, action: str) -> dict:
         self.actions.append((action, name))
-        self.containers[name]["status"] = {
+        info = self.containers[name]
+        info["status"] = {
             "start": "running",
             "stop": "exited",
             "restart": "running",
             "remove": "removed",
         }[action]
-        return self.containers[name]
+        if action == "remove":
+            self.containers.pop(name)
+        return info
+
+    def rename(self, name: str, new_name: str) -> dict:
+        self.actions.append(("rename", f"{name}->{new_name}"))
+        info = self.containers.pop(name)
+        info["name"] = new_name
+        self.containers[new_name] = info
+        return info
 
     def stats(self, name: str) -> dict:
         return {"cpu_percent": 1.5, "memory_bytes": 64 * 1024 * 1024}
@@ -130,6 +140,26 @@ def test_delete_quarantines_and_restore_recovers_agent(manager):
     assert restored.id == "research"
     assert (fleet.root / "agents" / "research" / "manifest.yaml").exists()
     assert ("remove", "hermes-research") in docker.actions
+
+
+def test_restore_failure_keeps_quarantine_retryable(manager, monkeypatch):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    fleet.delete_agent("research")
+    real_create = docker.create
+
+    def partial_create(*args, **kwargs):
+        real_create(*args, **kwargs)
+        raise RuntimeError("create failed")
+
+    docker.create = partial_create
+
+    with pytest.raises(RuntimeError, match="create failed"):
+        fleet.restore_agent("research")
+
+    assert not (fleet.agents_dir / "research").exists()
+    assert list(fleet.quarantine_dir.glob("*-research"))
+    assert "hermes-research" not in docker.containers
 
 
 def test_audit_log_redacts_secrets(manager):
@@ -266,6 +296,68 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
     adopted = fleet.adopt_existing("wiki")
 
     assert adopted.status == "created"
-    assert ("remove", "hermes") in docker.actions
+    assert ("rename", "hermes->hermes.fleet-adopt-wiki") in docker.actions
+    assert ("remove", "hermes.fleet-adopt-wiki") in docker.actions
     assert ("create", "hermes-wiki") not in docker.actions
     assert ("create", "hermes") in docker.actions
+
+
+def test_adopt_failure_restores_original_container_and_discovered_manifest(manager):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    original = {
+        "name": "hermes",
+        "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+    }
+    docker.containers["hermes"] = original.copy()
+    fleet.import_existing(
+        ImportAgentRequest(
+            id="wiki",
+            name="Wiki Writer",
+            template="wiki-writer",
+            container_name="hermes",
+            data_host_path="/home/hermes/.hermes",
+            credential_policy="shared",
+            provider="openai-codex",
+            model="gpt-5.4",
+            mounts={},
+            cpu_limit=1.0,
+            memory_mb=1536,
+        )
+    )
+    real_create = docker.create
+
+    def partial_create(*args, **kwargs):
+        real_create(*args, **kwargs)
+        raise RuntimeError("start failed")
+
+    docker.create = partial_create
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        fleet.adopt_existing("wiki")
+
+    assert docker.containers["hermes"]["labels"] == original["labels"]
+    assert fleet._load_manifest(fleet.agents_dir / "wiki").status == "discovered"
+    assert not any(name.startswith("hermes.fleet-adopt-") for name in docker.containers)
+
+
+def test_create_removes_container_when_final_manifest_write_fails(manager, monkeypatch):
+    fleet, docker = manager
+    real_write = fleet._write_manifest
+    calls = 0
+
+    def fail_second_write(agent_dir, manifest):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("disk full")
+        real_write(agent_dir, manifest)
+
+    monkeypatch.setattr(fleet, "_write_manifest", fail_second_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        fleet.create_agent(_request())
+
+    assert "hermes-research" not in docker.containers

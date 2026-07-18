@@ -7,9 +7,15 @@ from fastapi.testclient import TestClient
 class FakeSupervisorClient:
     def __init__(self):
         self.calls: list[tuple[str, str, dict | None]] = []
+        self.response = None
+        self.error = None
 
     async def request(self, method: str, path: str, json: dict | None = None):
         self.calls.append((method, path, json))
+        if self.error:
+            raise self.error
+        if self.response is not None:
+            return self.response
         if method == "GET" and path == "/agents":
             return {
                 "agents": [
@@ -65,13 +71,19 @@ def test_list_agents_returns_fleet_summary():
     assert fake.calls == [("GET", "/agents", None)]
 
 
-def test_create_agent_forwards_secret_once_without_echoing_it():
+def test_create_agent_forwards_secret_once_without_echoing_it(caplog):
     client, fake = _client()
+    sentinel = "fleet-secret-must-not-escape"
+    fake.response = {
+        "telegram_token": sentinel,
+        "nested": {"error": f"rejected {sentinel}"},
+        "lines": [f"startup log {sentinel}"],
+    }
     payload = {
         "id": "research",
         "name": "Research",
         "template": "read-only-researcher",
-        "telegram_token": "123456:super-secret",
+        "telegram_token": sentinel,
         "credential_policy": "shared",
         "provider": "openai-codex",
         "model": "gpt-5.4",
@@ -83,8 +95,9 @@ def test_create_agent_forwards_secret_once_without_echoing_it():
     response = client.post("/api/fleet/agents", json=payload)
 
     assert response.status_code == 201
-    assert "super-secret" not in response.text
-    assert fake.calls[0][2]["telegram_token"] == "123456:super-secret"
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
+    assert fake.calls[0][2]["telegram_token"] == sentinel
 
 
 def test_lifecycle_route_rejects_unknown_action_without_contacting_supervisor():
@@ -106,23 +119,56 @@ def test_host_capacity_is_proxied():
     assert fake.calls == [("GET", "/host", None)]
 
 
-def test_shared_credential_secret_is_not_echoed():
+def test_shared_credential_secret_is_not_echoed(caplog):
     client, fake = _client()
+    sentinel = "fleet-secret-must-not-escape"
+    fake.response = {
+        "secret": sentinel,
+        "nested": {"error": f"bad credential {sentinel}"},
+        "lines": [sentinel],
+    }
 
     response = client.put(
         "/api/fleet/credentials/openrouter",
-        json={"secret": "sk-or-secret"},
+        json={"secret": sentinel},
     )
 
     assert response.status_code == 200
-    assert "sk-or-secret" not in response.text
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
     assert fake.calls == [
         (
             "PUT",
             "/credentials/openrouter",
-            {"secret": "sk-or-secret"},
+            {"secret": sentinel},
         )
     ]
+
+
+def test_supervisor_error_detail_does_not_echo_create_secret(caplog):
+    from hermes_cli.fleet.client import SupervisorError
+
+    client, fake = _client()
+    sentinel = "fleet-secret-must-not-escape"
+    fake.error = SupervisorError(409, f"nested failure: {sentinel}")
+    payload = {
+        "id": "research",
+        "name": "Research",
+        "template": "read-only-researcher",
+        "telegram_token": sentinel,
+        "credential_policy": "shared",
+        "provider": "openai-codex",
+        "model": "gpt-5.4",
+        "mounts": {},
+        "cpu_limit": 1.0,
+        "memory_mb": 1024,
+    }
+
+    response = client.post("/api/fleet/agents", json=payload)
+
+    assert response.status_code == 409
+    assert sentinel not in response.text
+    assert sentinel not in caplog.text
 
 
 def test_import_current_codex_auth_uses_supervisor_source():

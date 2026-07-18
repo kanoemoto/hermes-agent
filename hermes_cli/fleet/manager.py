@@ -36,6 +36,7 @@ class DockerBackend(Protocol):
         self, manifest: AgentManifest, *, data_dir: Path, env_file: Path
     ) -> dict[str, Any]: ...
     def action(self, name: str, action: str) -> dict[str, Any]: ...
+    def rename(self, name: str, new_name: str) -> dict[str, Any]: ...
     def stats(self, name: str) -> dict[str, Any]: ...
     def logs(self, name: str, tail: int = 200) -> list[str]: ...
     def environment(self, name: str) -> dict[str, str]: ...
@@ -77,6 +78,7 @@ class FleetManager:
         agent_dir.mkdir(mode=0o700)
         data_dir.mkdir(mode=0o700)
         secrets_file = agent_dir / "secrets.env"
+        container_created = False
         try:
             self._atomic_write(
                 secrets_file,
@@ -97,9 +99,15 @@ class FleetManager:
                 data_dir=data_dir,
                 env_file=secrets_file,
             )
+            container_created = True
             manifest.status = str(info.get("status") or "created")
             self._write_manifest(agent_dir, manifest)
         except Exception:
+            if container_created:
+                try:
+                    self.docker.action(manifest.container_name, "remove")
+                except Exception:
+                    pass
             shutil.rmtree(agent_dir, ignore_errors=True)
             raise
         self._audit("agent.create", request.id)
@@ -153,12 +161,24 @@ class FleetManager:
             raise PermissionError("existing container is not in ai-agents project")
         if (info or {}).get("status") == "running":
             raise ValueError("stop the existing agent before adoption")
-        self.docker.action(manifest.container_name, "remove")
-        created = self.docker.create(
-            manifest,
-            data_dir=agent_dir / "data",
-            env_file=agent_dir / "secrets.env",
-        )
+        original_name = manifest.container_name
+        backup_name = f"{original_name}.fleet-adopt-{agent_id}"
+        self.docker.rename(original_name, backup_name)
+        try:
+            created = self.docker.create(
+                manifest,
+                data_dir=agent_dir / "data",
+                env_file=agent_dir / "secrets.env",
+            )
+        except Exception:
+            if self.docker.inspect(original_name):
+                try:
+                    self.docker.action(original_name, "remove")
+                except Exception:
+                    pass
+            self.docker.rename(backup_name, original_name)
+            raise
+        self.docker.action(backup_name, "remove")
         manifest.status = str(created.get("status") or "running")
         self._write_manifest(agent_dir, manifest)
         self._audit("agent.adopt", agent_id)
@@ -214,17 +234,27 @@ class FleetManager:
         destination = self.agents_dir / agent_id
         if destination.exists():
             raise ValueError(f"agent {agent_id!r} already exists")
-        os.replace(matches[0], destination)
-        manifest = self._load_manifest(destination)
-        manifest.status = "created"
-        manifest.deleted_at = None
-        info = self.docker.create(
-            manifest,
-            data_dir=destination / "data",
-            env_file=destination / "secrets.env",
-        )
-        manifest.status = str(info.get("status") or "created")
-        self._write_manifest(destination, manifest)
+        quarantine = matches[0]
+        manifest = self._load_manifest(quarantine)
+        os.replace(quarantine, destination)
+        try:
+            manifest.status = "created"
+            manifest.deleted_at = None
+            info = self.docker.create(
+                manifest,
+                data_dir=destination / "data",
+                env_file=destination / "secrets.env",
+            )
+            manifest.status = str(info.get("status") or "created")
+            self._write_manifest(destination, manifest)
+        except Exception:
+            if self.docker.inspect(manifest.container_name):
+                try:
+                    self.docker.action(manifest.container_name, "remove")
+                except Exception:
+                    pass
+            os.replace(destination, quarantine)
+            raise
         self._audit("agent.restore", agent_id)
         return self._summary(manifest)
 

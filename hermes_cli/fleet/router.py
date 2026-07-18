@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
@@ -28,11 +28,28 @@ async def _request(
     method: str,
     path: str,
     payload: dict | None = None,
+    secrets: tuple[str, ...] = (),
 ):
     try:
-        return await client.request(method, path, json=payload)
+        result = await client.request(method, path, json=payload)
+        return _redact_secrets(result, secrets)
     except SupervisorError as exc:
-        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
+        detail = _redact_secrets(exc.detail, secrets)
+        raise HTTPException(status_code=exc.status_code, detail=detail) from exc
+
+
+def _redact_secrets(value: Any, secrets: tuple[str, ...]) -> Any:
+    if isinstance(value, dict):
+        return {key: _redact_secrets(item, secrets) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_redact_secrets(item, secrets) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_redact_secrets(item, secrets) for item in value)
+    if isinstance(value, str):
+        for secret in secrets:
+            if secret:
+                value = value.replace(secret, "[REDACTED]")
+    return value
 
 
 @router.get("/agents")
@@ -42,12 +59,13 @@ async def list_agents(client: FleetClient):
 
 @router.post("/agents", status_code=status.HTTP_201_CREATED)
 async def create_agent(request: CreateAgentRequest, client: FleetClient):
-    result = await _request(client, "POST", "/agents", request.model_dump())
-    # The Supervisor contract never echoes credentials. Defensively strip the
-    # request-only field if a future implementation accidentally includes it.
-    if isinstance(result, dict):
-        result.pop("telegram_token", None)
-    return result
+    return await _request(
+        client,
+        "POST",
+        "/agents",
+        request.model_dump(),
+        secrets=(request.telegram_token,),
+    )
 
 
 @router.get("/agents/{agent_id}")
@@ -105,9 +123,8 @@ async def set_credential(
         "PUT",
         f"/credentials/{provider}",
         {"secret": request.secret},
+        secrets=(request.secret,),
     )
-    if isinstance(result, dict):
-        result.pop("secret", None)
     return result
 
 

@@ -156,6 +156,14 @@ class DockerEngineBackend:
         response.raise_for_status()
         return {"name": name, "status": status}
 
+    def rename(self, name: str, new_name: str) -> dict[str, Any]:
+        response = self.client.post(
+            f"/containers/{quote(name, safe='')}/rename",
+            params={"name": new_name},
+        )
+        response.raise_for_status()
+        return {"name": new_name}
+
     def stats(self, name: str) -> dict[str, Any]:
         response = self.client.get(
             f"/containers/{quote(name, safe='')}/stats",
