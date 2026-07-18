@@ -23,6 +23,7 @@ services:
       - fleet-runtime:/run/hermes-fleet
 
   hermes:
+    image: ai-agents/hermes:fleet-console-v1
     environment:
       HERMES_FLEET_SOCKET: /run/hermes-fleet/supervisor.sock
     volumes:

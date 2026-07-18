@@ -34,6 +34,14 @@ def test_fleet_compose_mounts_codex_source_read_only():
     assert "${HOME}/.codex:/shared-codex:ro" in volumes
 
 
+def test_fleet_compose_pins_dashboard_to_fleet_enabled_image():
+    compose = _compose()
+
+    assert compose["services"]["hermes"]["image"] == (
+        "ai-agents/hermes:fleet-console-v1"
+    )
+
+
 def test_fleet_services_share_only_the_runtime_socket_volume():
     compose = _compose()
     supervisor = compose["services"]["fleet-supervisor"]
