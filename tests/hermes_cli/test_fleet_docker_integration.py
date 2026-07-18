@@ -46,12 +46,12 @@ def wait_for_gateway_process(container_name: str, timeout: float = 20.0) -> str:
                 f"{container_name} exited before readiness (status={status[1]})"
             )
         probe = subprocess.run(
-            ["docker", "top", container_name, "-eo", "args"],
+            ["docker", "top", container_name],
             check=False,
             capture_output=True,
             text=True,
         )
-        last = probe.stdout
+        last = probe.stdout or probe.stderr
         if probe.returncode == 0 and "gateway run" in last:
             return last
         time.sleep(0.25)
