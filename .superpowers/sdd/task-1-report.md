@@ -248,6 +248,9 @@ Task 1 backend commit:
 
 1. Resolve or explicitly account for the stale `nobody:nogroup` generated
    egg-info backup before final branch cleanup.
+2. The follow-up API redaction regressions require FastAPI `TestClient`
+   outside the managed sandbox. The bounded escalated run was aborted before
+   returning a result, so those three tests remain pending external validation.
 
 ## Final Verification
 
@@ -265,3 +268,39 @@ $ .venv-fleet/bin/python -m pytest -q \
 ....................                                                     [100%]
 92 passed, 1 warning in 4.91s
 ```
+
+## Reviewer Follow-up
+
+Implemented failure-atomic restore, adoption rollback using a temporary
+container rename, container cleanup after a final create manifest-write
+failure, and recursive submitted-secret redaction for successful and error
+Supervisor payloads.
+
+Commit:
+
+```text
+bb400ec fix: make fleet operations failure atomic
+```
+
+Verification:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_core.py \
+  tests/hermes_cli/test_fleet_docker_backend.py
+................                                                         [100%]
+16 passed, 1 warning in 0.49s
+```
+
+The warning is the previously documented `.pytest_cache` permissions warning.
+
+```text
+$ timeout 60s .venv-fleet/bin/python -m pytest -vv \
+  tests/hermes_cli/test_fleet_api.py::test_create_agent_forwards_secret_once_without_echoing_it \
+  tests/hermes_cli/test_fleet_api.py::test_shared_credential_secret_is_not_echoed \
+  tests/hermes_cli/test_fleet_api.py::test_supervisor_error_detail_does_not_echo_create_secret
+```
+
+Result: the escalated command was aborted before it returned output; API
+validation is pending. A subsequent `py_compile` check was also inconclusive
+because the existing source `__pycache__` directory is not writable.
