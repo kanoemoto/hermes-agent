@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
 import {
   estimateAgentCapacity,
   fleetStatusTone,
@@ -52,5 +53,33 @@ describe("fleet helpers", () => {
 
   it("formats binary byte values for the fleet cards", () => {
     expect(formatFleetBytes(1024 * 1024 * 1024)).toBe("1.0 GB");
+  });
+
+  it("exposes agent cards as keyboard-navigable links", () => {
+    const source = readFileSync(
+      new URL("../pages/FleetPage.tsx", import.meta.url),
+      "utf8",
+    );
+
+    expect(source).toMatch(/<Link\s+to=\{`\/fleet\/\$\{agent\.id\}`\}/);
+  });
+
+  it("allows only one fleet refresh at a time", async () => {
+    const fleet = await import("./fleet");
+
+    expect(fleet).toHaveProperty("createRefreshGate");
+    const gate = (
+      fleet as typeof fleet & {
+        createRefreshGate: () => {
+          tryStart: () => (() => void) | null;
+        };
+      }
+    ).createRefreshGate();
+    const finish = gate.tryStart();
+
+    expect(finish).not.toBeNull();
+    expect(gate.tryStart()).toBeNull();
+    finish?.();
+    expect(gate.tryStart()).not.toBeNull();
   });
 });

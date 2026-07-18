@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
+import { Link, useNavigate } from "react-router-dom";
 import {
   Bot,
   Cpu,
@@ -15,6 +15,7 @@ import { Card, CardContent } from "@nous-research/ui/ui/components/card";
 import { H2 } from "@nous-research/ui/ui/components/typography/h2";
 import { api } from "@/lib/api";
 import {
+  createRefreshGate,
   estimateAgentCapacity,
   fleetStatusTone,
   formatFleetBytes,
@@ -52,8 +53,12 @@ export default function FleetPage() {
   const [host, setHost] = useState<FleetHost | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const refreshGate = useMemo(createRefreshGate, []);
 
   const load = useCallback(async () => {
+    const finish = refreshGate.tryStart();
+    if (!finish) return;
+    setLoading(true);
     try {
       const [fleet, capacity] = await Promise.all([
         api.getFleetAgents(),
@@ -65,9 +70,10 @@ export default function FleetPage() {
     } catch (e) {
       setError(String(e));
     } finally {
+      finish();
       setLoading(false);
     }
-  }, []);
+  }, [refreshGate]);
 
   useEffect(() => {
     void load();
@@ -146,48 +152,50 @@ export default function FleetPage() {
 
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
         {agents.map((agent) => (
-          <Card
+          <Link
+            to={`/fleet/${agent.id}`}
             key={agent.id}
-            className="cursor-pointer transition-colors hover:border-primary"
-            onClick={() => navigate(`/fleet/${agent.id}`)}
+            className="block rounded focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
-            <CardContent className="space-y-4 py-5">
-              <div className="flex items-start justify-between gap-3">
-                <div>
-                  <div className="font-semibold">{agent.name}</div>
-                  <div className="text-xs text-muted-foreground">
-                    @{agent.telegram.username} · {agent.template}
+            <Card className="h-full cursor-pointer transition-colors hover:border-primary">
+              <CardContent className="space-y-4 py-5">
+                <div className="flex items-start justify-between gap-3">
+                  <div>
+                    <div className="font-semibold">{agent.name}</div>
+                    <div className="text-xs text-muted-foreground">
+                      @{agent.telegram.username} · {agent.template}
+                    </div>
+                  </div>
+                  <Badge tone={fleetStatusTone(agent.status, agent.warning)}>
+                    {agent.warning ? "warning" : agent.status}
+                  </Badge>
+                </div>
+                <div className="grid grid-cols-2 gap-3 text-sm">
+                  <div>
+                    <div className="text-xs text-muted-foreground">Model</div>
+                    <div className="truncate font-mono">{agent.model}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">Auth</div>
+                    <div>{agent.credential_policy}</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">CPU</div>
+                    <div>{agent.resources.cpu_percent.toFixed(1)}%</div>
+                  </div>
+                  <div>
+                    <div className="text-xs text-muted-foreground">RAM</div>
+                    <div>{formatFleetBytes(agent.resources.memory_bytes)}</div>
                   </div>
                 </div>
-                <Badge tone={fleetStatusTone(agent.status, agent.warning)}>
-                  {agent.warning ? "warning" : agent.status}
-                </Badge>
-              </div>
-              <div className="grid grid-cols-2 gap-3 text-sm">
-                <div>
-                  <div className="text-xs text-muted-foreground">Model</div>
-                  <div className="truncate font-mono">{agent.model}</div>
-                </div>
-                <div>
-                  <div className="text-xs text-muted-foreground">Auth</div>
-                  <div>{agent.credential_policy}</div>
-                </div>
-                <div>
-                  <div className="text-xs text-muted-foreground">CPU</div>
-                  <div>{agent.resources.cpu_percent.toFixed(1)}%</div>
-                </div>
-                <div>
-                  <div className="text-xs text-muted-foreground">RAM</div>
-                  <div>{formatFleetBytes(agent.resources.memory_bytes)}</div>
-                </div>
-              </div>
-              {agent.warning && (
-                <div className="border-l-2 border-warning pl-3 text-xs text-warning">
-                  {agent.warning}
-                </div>
-              )}
-            </CardContent>
-          </Card>
+                {agent.warning && (
+                  <div className="border-l-2 border-warning pl-3 text-xs text-warning">
+                    {agent.warning}
+                  </div>
+                )}
+              </CardContent>
+            </Card>
+          </Link>
         ))}
         {!loading && agents.length === 0 && !error && (
           <Card className="border-dashed">

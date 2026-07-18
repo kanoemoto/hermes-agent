@@ -54,6 +54,25 @@ export interface ImportFleetAgent
   data_host_path: string;
 }
 
+export function createRefreshGate(): {
+  tryStart: () => (() => void) | null;
+} {
+  let active = false;
+
+  return {
+    tryStart() {
+      if (active) return null;
+      active = true;
+      let finished = false;
+      return () => {
+        if (finished) return;
+        finished = true;
+        active = false;
+      };
+    },
+  };
+}
+
 export function formatFleetBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 ** 2) return `${(bytes / 1024).toFixed(1)} KB`;
