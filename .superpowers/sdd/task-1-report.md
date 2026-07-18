@@ -304,3 +304,46 @@ $ timeout 60s .venv-fleet/bin/python -m pytest -vv \
 Result: the escalated command was aborted before it returned output; API
 validation is pending. A subsequent `py_compile` check was also inconclusive
 because the existing source `__pycache__` directory is not writable.
+
+## Second Reviewer Follow-up
+
+Closed the remaining rollback gaps:
+
+- partial Docker create/start failures are detected through Fleet ownership
+  labels and cleaned up;
+- adoption persists the managed manifest before deleting the original backup;
+- manifest persistence and backup-removal failures roll back to the original
+  service and discovered manifest while the backup still exists;
+- a post-removal Docker error preserves the managed service and manifest when
+  the original backup is already gone.
+
+Commit:
+
+```text
+37035a7 fix: close fleet rollback gaps
+```
+
+Fresh verification:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_core.py \
+  tests/hermes_cli/test_fleet_docker_backend.py
+...................                                                      [100%]
+19 passed, 1 warning in 0.55s
+```
+
+```text
+$ timeout --signal=KILL 30s .venv-fleet/bin/python -m pytest -vv -s \
+  tests/hermes_cli/test_fleet_api.py::test_create_agent_forwards_secret_once_without_echoing_it \
+  tests/hermes_cli/test_fleet_api.py::test_shared_credential_secret_is_not_echoed \
+  tests/hermes_cli/test_fleet_api.py::test_supervisor_error_detail_does_not_echo_create_secret
+...
+tests/hermes_cli/test_fleet_api.py::test_create_agent_forwards_secret_once_without_echoing_it PASSED
+tests/hermes_cli/test_fleet_api.py::test_shared_credential_secret_is_not_echoed PASSED
+tests/hermes_cli/test_fleet_api.py::test_supervisor_error_detail_does_not_echo_create_secret PASSED
+3 passed, 1 warning in 0.60s
+```
+
+Both warnings are the previously documented inability to write
+`.pytest_cache`; collection and execution completed successfully.
