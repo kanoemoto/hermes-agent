@@ -1,0 +1,393 @@
+from __future__ import annotations
+
+import json
+import os
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Protocol
+
+import yaml
+
+from .models import (
+    AgentManifest,
+    AgentSummary,
+    CreateAgentRequest,
+    ImportAgentRequest,
+    QuarantinedAgent,
+    ResourceSummary,
+    TelegramSummary,
+)
+
+
+FLEET_LABEL = "com.openai.hermes.fleet"
+AGENT_ID_LABEL = "com.openai.hermes.agent-id"
+SHARED_CREDENTIAL_ENV = {
+    "openrouter": "OPENROUTER_API_KEY",
+    "openai": "OPENAI_API_KEY",
+    "anthropic": "ANTHROPIC_API_KEY",
+    "exa": "EXA_API_KEY",
+}
+
+
+class DockerBackend(Protocol):
+    def inspect(self, name: str) -> dict[str, Any] | None: ...
+    def create(
+        self, manifest: AgentManifest, *, data_dir: Path, env_file: Path
+    ) -> dict[str, Any]: ...
+    def action(self, name: str, action: str) -> dict[str, Any]: ...
+    def stats(self, name: str) -> dict[str, Any]: ...
+    def logs(self, name: str, tail: int = 200) -> list[str]: ...
+    def environment(self, name: str) -> dict[str, str]: ...
+
+
+class FleetManager:
+    def __init__(
+        self,
+        *,
+        root: Path,
+        docker: DockerBackend,
+        telegram_validator: Callable[[str], dict[str, Any]],
+    ):
+        self.root = Path(root)
+        self.docker = docker
+        self.telegram_validator = telegram_validator
+        self.agents_dir = self.root / "agents"
+        self.quarantine_dir = self.root / "quarantine"
+        self.credentials_dir = self.root / "credentials" / "shared"
+        for directory in (
+            self.root,
+            self.agents_dir,
+            self.quarantine_dir,
+            self.credentials_dir,
+        ):
+            directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+            directory.chmod(0o700)
+
+    def create_agent(self, request: CreateAgentRequest) -> AgentSummary:
+        agent_dir = self.agents_dir / request.id
+        if agent_dir.exists():
+            raise ValueError(f"agent {request.id!r} already exists")
+        self._reject_duplicate_token(request.telegram_token)
+        telegram = self.telegram_validator(request.telegram_token)
+        if not telegram.get("ok"):
+            raise ValueError(telegram.get("error") or "Telegram token validation failed")
+
+        data_dir = agent_dir / "data"
+        agent_dir.mkdir(mode=0o700)
+        data_dir.mkdir(mode=0o700)
+        secrets_file = agent_dir / "secrets.env"
+        try:
+            self._atomic_write(
+                secrets_file,
+                f"TELEGRAM_BOT_TOKEN={request.telegram_token}\n",
+                mode=0o600,
+            )
+            manifest = AgentManifest(
+                **request.model_dump(exclude={"telegram_token"}),
+                container_name=f"hermes-{request.id}",
+                telegram_bot_id=str(telegram["bot_id"]),
+                telegram_username=str(telegram["username"]),
+            )
+            self._write_manifest(agent_dir, manifest)
+            if request.credential_policy == "shared":
+                self._copy_shared_codex_auth(agent_dir)
+            info = self.docker.create(
+                manifest,
+                data_dir=data_dir,
+                env_file=secrets_file,
+            )
+            manifest.status = str(info.get("status") or "created")
+            self._write_manifest(agent_dir, manifest)
+        except Exception:
+            shutil.rmtree(agent_dir, ignore_errors=True)
+            raise
+        self._audit("agent.create", request.id)
+        return self._summary(manifest)
+
+    def import_existing(self, request: ImportAgentRequest) -> AgentSummary:
+        agent_dir = self.agents_dir / request.id
+        if agent_dir.exists():
+            raise ValueError(f"agent {request.id!r} already exists")
+        info = self.docker.inspect(request.container_name)
+        labels = (info or {}).get("labels") or {}
+        if labels.get("com.docker.compose.project") != "ai-agents":
+            raise PermissionError("existing container is not in ai-agents project")
+        environment = self.docker.environment(request.container_name)
+        token = environment.get("TELEGRAM_BOT_TOKEN", "")
+        telegram = self.telegram_validator(token)
+        if not token or not telegram.get("ok"):
+            raise ValueError("existing container has no valid Telegram token")
+        self._reject_duplicate_token(token)
+        agent_dir.mkdir(mode=0o700)
+        (agent_dir / "data").mkdir(mode=0o700)
+        allowed_env = {
+            key: value
+            for key, value in environment.items()
+            if key == "TELEGRAM_BOT_TOKEN"
+            or key in SHARED_CREDENTIAL_ENV.values()
+        }
+        self._atomic_write(
+            agent_dir / "secrets.env",
+            "".join(f"{key}={value}\n" for key, value in allowed_env.items()),
+            mode=0o600,
+        )
+        manifest = AgentManifest(
+            **request.model_dump(),
+            telegram_bot_id=str(telegram["bot_id"]),
+            telegram_username=str(telegram["username"]),
+            status="discovered",
+        )
+        self._write_manifest(agent_dir, manifest)
+        self._audit("agent.discover", request.id)
+        return self._summary(manifest)
+
+    def adopt_existing(self, agent_id: str) -> AgentSummary:
+        agent_dir = self.agents_dir / agent_id
+        manifest = self._load_manifest(agent_dir)
+        if manifest.status != "discovered":
+            raise ValueError("agent is not awaiting adoption")
+        info = self.docker.inspect(manifest.container_name)
+        labels = (info or {}).get("labels") or {}
+        if labels.get("com.docker.compose.project") != "ai-agents":
+            raise PermissionError("existing container is not in ai-agents project")
+        if (info or {}).get("status") == "running":
+            raise ValueError("stop the existing agent before adoption")
+        self.docker.action(manifest.container_name, "remove")
+        created = self.docker.create(
+            manifest,
+            data_dir=agent_dir / "data",
+            env_file=agent_dir / "secrets.env",
+        )
+        manifest.status = str(created.get("status") or "running")
+        self._write_manifest(agent_dir, manifest)
+        self._audit("agent.adopt", agent_id)
+        return self._summary(manifest)
+
+    def list_agents(self) -> list[AgentSummary]:
+        summaries: list[AgentSummary] = []
+        for path in sorted(self.agents_dir.iterdir()):
+            if path.is_dir() and (path / "manifest.yaml").exists():
+                summaries.append(self.get_agent(path.name))
+        return summaries
+
+    def get_agent(self, agent_id: str) -> AgentSummary:
+        manifest = self._load_manifest(self.agents_dir / agent_id)
+        info = self.docker.inspect(manifest.container_name)
+        if info:
+            manifest.status = str(info.get("status") or manifest.status)
+        try:
+            resources = ResourceSummary(**self.docker.stats(manifest.container_name))
+        except Exception:
+            resources = ResourceSummary()
+        return self._summary(manifest, resources=resources)
+
+    def lifecycle(self, agent_id: str, action: str) -> AgentSummary:
+        if action not in {"start", "stop", "restart"}:
+            raise ValueError(f"unsupported lifecycle action: {action}")
+        manifest = self._load_manifest(self.agents_dir / agent_id)
+        self._require_managed_container(manifest)
+        info = self.docker.action(manifest.container_name, action)
+        manifest.status = str(info.get("status") or manifest.status)
+        self._write_manifest(self.agents_dir / agent_id, manifest)
+        self._audit(f"agent.{action}", agent_id)
+        return self._summary(manifest)
+
+    def delete_agent(self, agent_id: str) -> QuarantinedAgent:
+        agent_dir = self.agents_dir / agent_id
+        manifest = self._load_manifest(agent_dir)
+        self._require_managed_container(manifest)
+        self.docker.action(manifest.container_name, "remove")
+        now = datetime.now(timezone.utc)
+        manifest.status = "quarantined"
+        manifest.deleted_at = now
+        self._write_manifest(agent_dir, manifest)
+        destination = self.quarantine_dir / f"{now.strftime('%Y%m%dT%H%M%SZ')}-{agent_id}"
+        os.replace(agent_dir, destination)
+        self._audit("agent.delete", agent_id)
+        return QuarantinedAgent(id=agent_id, deleted_at=now)
+
+    def restore_agent(self, agent_id: str) -> AgentSummary:
+        matches = sorted(self.quarantine_dir.glob(f"*-{agent_id}"), reverse=True)
+        if not matches:
+            raise FileNotFoundError(f"no quarantined agent {agent_id!r}")
+        destination = self.agents_dir / agent_id
+        if destination.exists():
+            raise ValueError(f"agent {agent_id!r} already exists")
+        os.replace(matches[0], destination)
+        manifest = self._load_manifest(destination)
+        manifest.status = "created"
+        manifest.deleted_at = None
+        info = self.docker.create(
+            manifest,
+            data_dir=destination / "data",
+            env_file=destination / "secrets.env",
+        )
+        manifest.status = str(info.get("status") or "created")
+        self._write_manifest(destination, manifest)
+        self._audit("agent.restore", agent_id)
+        return self._summary(manifest)
+
+    def logs(self, agent_id: str, tail: int = 200) -> list[str]:
+        manifest = self._load_manifest(self.agents_dir / agent_id)
+        self._require_managed_container(manifest)
+        return self.docker.logs(manifest.container_name, max(1, min(tail, 2000)))
+
+    def list_shared_credentials(self) -> list[dict[str, Any]]:
+        configured = [
+            {"provider": path.stem, "configured": True}
+            for path in sorted(self.credentials_dir.glob("*.secret"))
+            if path.stem in SHARED_CREDENTIAL_ENV
+        ]
+        if (self.credentials_dir / "openai-codex.json").exists():
+            configured.append({"provider": "openai-codex", "configured": True})
+        return sorted(configured, key=lambda item: item["provider"])
+
+    def set_shared_credential(self, provider: str, secret: str) -> dict[str, Any]:
+        env_name = SHARED_CREDENTIAL_ENV.get(provider)
+        if env_name is None:
+            raise ValueError(f"unsupported credential provider: {provider}")
+        if not secret or "\n" in secret or "\r" in secret:
+            raise ValueError("credential secret must be a non-empty single line")
+        self._atomic_write(
+            self.credentials_dir / f"{provider}.secret",
+            secret,
+            mode=0o600,
+        )
+        for agent_dir in self.agents_dir.iterdir():
+            if not agent_dir.is_dir() or not (agent_dir / "manifest.yaml").exists():
+                continue
+            manifest = self._load_manifest(agent_dir)
+            if manifest.credential_policy != "shared":
+                continue
+            secrets_file = agent_dir / "secrets.env"
+            values = self._parse_env_file(secrets_file)
+            values[env_name] = secret
+            content = "".join(f"{key}={value}\n" for key, value in values.items())
+            self._atomic_write(secrets_file, content, mode=0o600)
+        self._audit("credential.update", f"shared:{provider}")
+        return {"provider": provider, "configured": True}
+
+    def import_codex_auth(self, source: Path) -> dict[str, Any]:
+        try:
+            payload = json.loads(Path(source).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError("Codex auth file is invalid") from exc
+        tokens = payload.get("tokens") or payload
+        if not tokens.get("access_token") or not tokens.get("refresh_token"):
+            raise ValueError("Codex auth is missing tokens")
+        canonical = json.dumps(payload, separators=(",", ":"))
+        self._atomic_write(
+            self.credentials_dir / "openai-codex.json",
+            canonical,
+            mode=0o600,
+        )
+        for agent_dir in self.agents_dir.iterdir():
+            if not agent_dir.is_dir() or not (agent_dir / "manifest.yaml").exists():
+                continue
+            manifest = self._load_manifest(agent_dir)
+            if manifest.credential_policy == "shared":
+                self._copy_shared_codex_auth(agent_dir)
+        self._audit("credential.update", "shared:openai-codex")
+        return {"provider": "openai-codex", "configured": True}
+
+    def _require_managed_container(self, manifest: AgentManifest) -> dict[str, Any]:
+        info = self.docker.inspect(manifest.container_name)
+        labels = (info or {}).get("labels") or {}
+        if (
+            labels.get(FLEET_LABEL) != "true"
+            or labels.get(AGENT_ID_LABEL) != manifest.id
+        ):
+            raise PermissionError("container labels do not match Fleet manifest")
+        return info
+
+    def _reject_duplicate_token(self, token: str) -> None:
+        for secrets_file in self.agents_dir.glob("*/secrets.env"):
+            for line in secrets_file.read_text(encoding="utf-8").splitlines():
+                if line.startswith("TELEGRAM_BOT_TOKEN=") and line.partition("=")[2] == token:
+                    raise ValueError("Telegram token is already registered")
+
+    @staticmethod
+    def _parse_env_file(path: Path) -> dict[str, str]:
+        values: dict[str, str] = {}
+        if not path.exists():
+            return values
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            values[key] = value
+        return values
+
+    def _load_manifest(self, agent_dir: Path) -> AgentManifest:
+        manifest_file = agent_dir / "manifest.yaml"
+        if not manifest_file.exists():
+            raise FileNotFoundError(f"unknown Fleet agent {agent_dir.name!r}")
+        return AgentManifest.model_validate(
+            yaml.safe_load(manifest_file.read_text(encoding="utf-8"))
+        )
+
+    def _copy_shared_codex_auth(self, agent_dir: Path) -> None:
+        source = self.credentials_dir / "openai-codex.json"
+        if not source.exists():
+            return
+        destination_dir = agent_dir / "data" / ".codex"
+        destination_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        destination_dir.chmod(0o700)
+        self._atomic_write(
+            destination_dir / "auth.json",
+            source.read_text(encoding="utf-8"),
+            mode=0o600,
+        )
+
+    def _write_manifest(self, agent_dir: Path, manifest: AgentManifest) -> None:
+        payload = yaml.safe_dump(
+            manifest.model_dump(mode="json"),
+            sort_keys=False,
+            allow_unicode=True,
+        )
+        self._atomic_write(agent_dir / "manifest.yaml", payload, mode=0o600)
+
+    @staticmethod
+    def _atomic_write(path: Path, content: str, *, mode: int) -> None:
+        temp = path.with_suffix(path.suffix + ".tmp")
+        temp.write_text(content, encoding="utf-8")
+        temp.chmod(mode)
+        os.replace(temp, path)
+        path.chmod(mode)
+
+    def _audit(self, action: str, agent_id: str) -> None:
+        record = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "action": action,
+            "agent_id": agent_id,
+        }
+        audit_file = self.root / "audit.jsonl"
+        fd = os.open(audit_file, os.O_APPEND | os.O_CREAT | os.O_WRONLY, 0o600)
+        try:
+            os.write(fd, (json.dumps(record, separators=(",", ":")) + "\n").encode())
+        finally:
+            os.close(fd)
+        audit_file.chmod(0o600)
+
+    @staticmethod
+    def _summary(
+        manifest: AgentManifest,
+        *,
+        resources: ResourceSummary | None = None,
+    ) -> AgentSummary:
+        return AgentSummary(
+            id=manifest.id,
+            name=manifest.name,
+            template=manifest.template,
+            container_name=manifest.container_name,
+            status=manifest.status,
+            provider=manifest.provider,
+            model=manifest.model,
+            credential_policy=manifest.credential_policy,
+            telegram=TelegramSummary(
+                username=manifest.telegram_username,
+                bot_id=manifest.telegram_bot_id,
+            ),
+            resources=resources or ResourceSummary(),
+        )

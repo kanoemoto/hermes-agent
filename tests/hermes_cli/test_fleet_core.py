@@ -1,0 +1,271 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+
+class FakeDocker:
+    def __init__(self):
+        self.containers: dict[str, dict] = {}
+        self.actions: list[tuple[str, str]] = []
+
+    def inspect(self, name: str) -> dict | None:
+        return self.containers.get(name)
+
+    def create(self, manifest, *, data_dir: Path, env_file: Path) -> dict:
+        name = manifest.container_name
+        info = {
+            "name": name,
+            "status": "created",
+            "labels": {
+                "com.openai.hermes.fleet": "true",
+                "com.openai.hermes.agent-id": manifest.id,
+            },
+        }
+        self.containers[name] = info
+        self.actions.append(("create", name))
+        return info
+
+    def action(self, name: str, action: str) -> dict:
+        self.actions.append((action, name))
+        self.containers[name]["status"] = {
+            "start": "running",
+            "stop": "exited",
+            "restart": "running",
+            "remove": "removed",
+        }[action]
+        return self.containers[name]
+
+    def stats(self, name: str) -> dict:
+        return {"cpu_percent": 1.5, "memory_bytes": 64 * 1024 * 1024}
+
+    def logs(self, name: str, tail: int = 200) -> list[str]:
+        return ["gateway ready"]
+
+    def environment(self, name: str) -> dict[str, str]:
+        return {
+            "TELEGRAM_BOT_TOKEN": "987654:existing-secret",
+            "OPENROUTER_API_KEY": "shared-key",
+        }
+
+
+@pytest.fixture
+def manager(tmp_path):
+    from hermes_cli.fleet.manager import FleetManager
+
+    docker = FakeDocker()
+    return FleetManager(
+        root=tmp_path / "fleet",
+        docker=docker,
+        telegram_validator=lambda token: {
+            "ok": True,
+            "bot_id": "42",
+            "username": "fleet_test_bot",
+        },
+    ), docker
+
+
+def _request(**overrides):
+    from hermes_cli.fleet.models import CreateAgentRequest
+
+    values = {
+        "id": "research",
+        "name": "Research Agent",
+        "template": "read-only-researcher",
+        "telegram_token": "123456:secret-token",
+        "credential_policy": "shared",
+        "provider": "openai-codex",
+        "model": "gpt-5.4",
+        "mounts": {"/vault": "ro", "/workspace": "ro"},
+        "cpu_limit": 1.0,
+        "memory_mb": 1024,
+    }
+    values.update(overrides)
+    return CreateAgentRequest(**values)
+
+
+def test_create_agent_writes_private_state_without_returning_token(manager):
+    fleet, docker = manager
+
+    summary = fleet.create_agent(_request())
+
+    assert summary.id == "research"
+    assert summary.telegram.username == "fleet_test_bot"
+    assert "secret-token" not in summary.model_dump_json()
+    agent_dir = fleet.root / "agents" / "research"
+    assert (agent_dir / "manifest.yaml").exists()
+    assert (agent_dir / "secrets.env").stat().st_mode & 0o777 == 0o600
+    assert (agent_dir / "data").stat().st_mode & 0o777 == 0o700
+    assert docker.actions == [("create", "hermes-research")]
+
+
+def test_duplicate_telegram_token_is_rejected(manager):
+    fleet, _ = manager
+    fleet.create_agent(_request())
+
+    with pytest.raises(ValueError, match="already registered"):
+        fleet.create_agent(_request(id="second", name="Second"))
+
+
+def test_lifecycle_rejects_container_without_matching_fleet_labels(manager):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    docker.containers["hermes-research"]["labels"]["com.openai.hermes.agent-id"] = "other"
+
+    with pytest.raises(PermissionError, match="labels"):
+        fleet.lifecycle("research", "restart")
+
+
+def test_delete_quarantines_and_restore_recovers_agent(manager):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+
+    deleted = fleet.delete_agent("research")
+
+    assert deleted.status == "quarantined"
+    assert not (fleet.root / "agents" / "research").exists()
+    restored = fleet.restore_agent("research")
+    assert restored.id == "research"
+    assert (fleet.root / "agents" / "research" / "manifest.yaml").exists()
+    assert ("remove", "hermes-research") in docker.actions
+
+
+def test_audit_log_redacts_secrets(manager):
+    fleet, _ = manager
+    fleet.create_agent(_request())
+
+    lines = (fleet.root / "audit.jsonl").read_text().splitlines()
+    event = json.loads(lines[-1])
+
+    assert event["action"] == "agent.create"
+    assert event["agent_id"] == "research"
+    assert "secret-token" not in lines[-1]
+
+
+def test_shared_credential_fans_out_without_being_returned(manager):
+    fleet, _ = manager
+    fleet.create_agent(_request())
+
+    status = fleet.set_shared_credential("openrouter", "sk-or-secret")
+
+    assert status == {"provider": "openrouter", "configured": True}
+    assert fleet.list_shared_credentials() == [
+        {"provider": "openrouter", "configured": True}
+    ]
+    secrets = (fleet.root / "agents" / "research" / "secrets.env").read_text()
+    assert "OPENROUTER_API_KEY=sk-or-secret" in secrets
+    assert "sk-or-secret" not in json.dumps(status)
+
+
+def test_shared_credential_rejects_unknown_provider(manager):
+    fleet, _ = manager
+
+    with pytest.raises(ValueError, match="unsupported credential provider"):
+        fleet.set_shared_credential("arbitrary-env", "secret")
+
+
+def test_import_codex_auth_validates_and_distributes_private_copy(manager, tmp_path):
+    fleet, _ = manager
+    fleet.create_agent(_request())
+    source = tmp_path / "auth.json"
+    source.write_text(
+        json.dumps(
+            {
+                "tokens": {
+                    "access_token": "access-secret",
+                    "refresh_token": "refresh-secret",
+                }
+            }
+        )
+    )
+
+    status = fleet.import_codex_auth(source)
+
+    assert status == {"provider": "openai-codex", "configured": True}
+    copied = fleet.root / "agents" / "research" / "data" / ".codex" / "auth.json"
+    assert copied.stat().st_mode & 0o777 == 0o600
+    assert json.loads(copied.read_text())["tokens"]["refresh_token"] == "refresh-secret"
+    assert "refresh-secret" not in json.dumps(status)
+
+
+def test_import_codex_auth_rejects_missing_refresh_token(manager, tmp_path):
+    fleet, _ = manager
+    source = tmp_path / "auth.json"
+    source.write_text(json.dumps({"tokens": {"access_token": "only-access"}}))
+
+    with pytest.raises(ValueError, match="missing tokens"):
+        fleet.import_codex_auth(source)
+
+
+def test_discover_existing_agent_keeps_external_data_path_and_requires_adoption(
+    manager,
+):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    docker.containers["hermes"] = {
+        "name": "hermes",
+        "status": "running",
+        "labels": {
+            "com.docker.compose.project": "ai-agents",
+            "com.docker.compose.service": "hermes",
+        },
+    }
+
+    summary = fleet.import_existing(
+        ImportAgentRequest(
+            id="wiki",
+            name="Wiki Writer",
+            template="wiki-writer",
+            container_name="hermes",
+            data_host_path="/home/hermes/.hermes",
+            credential_policy="shared",
+            provider="openai-codex",
+            model="gpt-5.4",
+            mounts={"/vault": "rw", "/brain-agent": "rw"},
+            cpu_limit=1.0,
+            memory_mb=1536,
+        )
+    )
+
+    assert summary.status == "discovered"
+    manifest = fleet._load_manifest(fleet.root / "agents" / "wiki")
+    assert manifest.data_host_path == "/home/hermes/.hermes"
+    assert "existing-secret" not in summary.model_dump_json()
+    with pytest.raises(PermissionError):
+        fleet.lifecycle("wiki", "restart")
+
+
+def test_adopt_existing_recreates_container_with_fleet_labels(manager):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    docker.containers["hermes"] = {
+        "name": "hermes",
+        "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+    }
+    fleet.import_existing(
+        ImportAgentRequest(
+            id="wiki",
+            name="Wiki Writer",
+            template="wiki-writer",
+            container_name="hermes",
+            data_host_path="/home/hermes/.hermes",
+            credential_policy="shared",
+            provider="openai-codex",
+            model="gpt-5.4",
+            mounts={},
+            cpu_limit=1.0,
+            memory_mb=1536,
+        )
+    )
+
+    adopted = fleet.adopt_existing("wiki")
+
+    assert adopted.status == "created"
+    assert ("remove", "hermes") in docker.actions
+    assert ("create", "hermes-wiki") not in docker.actions
+    assert ("create", "hermes") in docker.actions
