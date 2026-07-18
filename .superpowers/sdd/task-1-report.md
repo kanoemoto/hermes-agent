@@ -238,7 +238,11 @@ No production file or test file was edited during runtime diagnosis.
 
 ## Commits
 
-Task 1 backend commit: recorded after commit below.
+Task 1 backend commit:
+
+```text
+85d7eeb feat: add hardened fleet supervisor backend
+```
 
 ## Concerns / Required Follow-up
 
