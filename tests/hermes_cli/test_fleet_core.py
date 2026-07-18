@@ -68,6 +68,9 @@ class FakeDocker:
             return json.dumps({"tokens": {"access_token": "imported-codex-sentinel", "refresh_token": "refresh"}}).encode()
         return None
 
+    def write_file(self, name: str, path: str, content: bytes) -> None:
+        self.actions.append(("write_file", f"{name}:{path}:{content.decode()}"))
+
 
 @pytest.fixture
 def manager(tmp_path):
@@ -282,6 +285,27 @@ def test_import_codex_auth_validates_and_distributes_private_copy(manager, tmp_p
     assert "refresh-secret" not in json.dumps(status)
 
 
+def test_codex_rotation_updates_managed_imported_external_runtime(manager, tmp_path):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    manifest = fleet._load_manifest(fleet.agents_dir / "research")
+    manifest.data_host_path = "/home/hermes/external"
+    fleet._write_manifest(fleet.agents_dir / "research", manifest)
+    source = tmp_path / "auth.json"
+    source.write_text(json.dumps({
+        "tokens": {"access_token": "rotated-secret", "refresh_token": "refresh"}
+    }))
+
+    fleet.import_codex_auth(source)
+
+    assert any(
+        action == "write_file"
+        and target.startswith("hermes-research:/opt/data/.codex/auth.json:")
+        and "rotated-secret" in target
+        for action, target in docker.actions
+    )
+
+
 def test_import_codex_auth_rejects_missing_refresh_token(manager, tmp_path):
     fleet, _ = manager
     source = tmp_path / "auth.json"
@@ -363,6 +387,11 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
     assert ("remove", "hermes.fleet-adopt-wiki") in docker.actions
     assert ("create", "hermes-wiki") not in docker.actions
     assert ("create", "hermes") in docker.actions
+    assert any(
+        action == "write_file"
+        and target.startswith("hermes.fleet-adopt-wiki:/opt/data/.codex/auth.json:")
+        for action, target in docker.actions
+    )
     docker.logs = lambda *args, **kwargs: ["token=imported-codex-sentinel"]
     assert fleet.logs("wiki") == ["token=[REDACTED]"]
 

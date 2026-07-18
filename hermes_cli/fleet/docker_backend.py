@@ -227,21 +227,60 @@ class DockerEngineBackend:
         return values
 
     def read_file(self, name: str, path: str) -> bytes | None:
-        response = self.client.get(
-            f"/containers/{quote(name, safe='')}/archive",
+        with self.client.stream(
+            "GET", f"/containers/{quote(name, safe='')}/archive",
             params={"path": path},
-        )
-        if response.status_code == 404:
-            return None
-        response.raise_for_status()
-        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:*") as archive:
+        ) as response:
+            if response.status_code == 404:
+                return None
+            response.raise_for_status()
+            length = response.headers.get("Content-Length")
+            if length and int(length) > self.MAX_ARCHIVE_BYTES:
+                raise ValueError("Docker archive exceeds size limit")
+            body = bytearray()
+            for chunk in response.iter_bytes():
+                body.extend(chunk)
+                if len(body) > self.MAX_ARCHIVE_BYTES:
+                    raise ValueError("Docker archive exceeds size limit")
+        expected = Path(path).name
+        with tarfile.open(fileobj=io.BytesIO(body), mode="r:*") as archive:
             members = [member for member in archive.getmembers() if member.isfile()]
-            if len(members) != 1:
-                raise ValueError(f"container path {path!r} did not resolve to one file")
-            extracted = archive.extractfile(members[0])
+            all_members = archive.getmembers()
+            if len(all_members) != 1 or len(members) != 1:
+                raise ValueError("Docker archive must contain exactly one regular file")
+            member = members[0]
+            if member.name != expected or member.issym() or member.islnk():
+                raise ValueError("Docker archive contained an unexpected file path or type")
+            if member.size > self.MAX_MEMBER_BYTES:
+                raise ValueError("Docker archive member exceeds size limit")
+            extracted = archive.extractfile(member)
             if extracted is None:
                 return None
-            return extracted.read()
+            content = extracted.read(self.MAX_MEMBER_BYTES + 1)
+            if len(content) > self.MAX_MEMBER_BYTES:
+                raise ValueError("Docker archive member exceeds size limit")
+            return content
+
+    def write_file(self, name: str, path: str, content: bytes) -> None:
+        if path != "/opt/data/.codex/auth.json":
+            raise ValueError("unsupported container write path")
+        if len(content) > self.MAX_MEMBER_BYTES:
+            raise ValueError("container file exceeds size limit")
+        payload = io.BytesIO()
+        with tarfile.open(fileobj=payload, mode="w") as archive:
+            member = tarfile.TarInfo("auth.json")
+            member.size = len(content)
+            member.mode = 0o600
+            archive.addfile(member, io.BytesIO(content))
+        if payload.tell() > self.MAX_ARCHIVE_BYTES:
+            raise ValueError("Docker archive exceeds size limit")
+        response = self.client.put(
+            f"/containers/{quote(name, safe='')}/archive",
+            params={"path": "/opt/data/.codex"},
+            content=payload.getvalue(),
+            headers={"Content-Type": "application/x-tar"},
+        )
+        response.raise_for_status()
 
     def _host_path(self, local_path: Path) -> Path:
         relative = local_path.resolve().relative_to(self.local_fleet_root.resolve())
@@ -255,3 +294,5 @@ class DockerEngineBackend:
             if stripped and not stripped.startswith("#") and "=" in stripped:
                 values.append(stripped)
         return values
+    MAX_ARCHIVE_BYTES = 1024 * 1024
+    MAX_MEMBER_BYTES = 256 * 1024

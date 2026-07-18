@@ -41,6 +41,7 @@ class DockerBackend(Protocol):
     def logs(self, name: str, tail: int = 200) -> list[str]: ...
     def environment(self, name: str) -> dict[str, str]: ...
     def read_file(self, name: str, path: str) -> bytes | None: ...
+    def write_file(self, name: str, path: str, content: bytes) -> None: ...
 
 
 class FleetManager:
@@ -198,6 +199,13 @@ class FleetManager:
         self.docker.rename(original_name, backup_name)
         manifest_persisted = False
         try:
+            auth_file = agent_dir / "data" / ".codex" / "auth.json"
+            if auth_file.exists():
+                self.docker.write_file(
+                    backup_name,
+                    "/opt/data/.codex/auth.json",
+                    auth_file.read_bytes(),
+                )
             created = self.docker.create(
                 manifest,
                 data_dir=agent_dir / "data",
@@ -351,17 +359,45 @@ class FleetManager:
         if not tokens.get("access_token") or not tokens.get("refresh_token"):
             raise ValueError("Codex auth is missing tokens")
         canonical = json.dumps(payload, separators=(",", ":"))
-        self._atomic_write(
-            self.credentials_dir / "openai-codex.json",
-            canonical,
-            mode=0o600,
-        )
+        agent_dirs: list[Path] = []
+        runtime_updates: list[tuple[str, bytes | None]] = []
         for agent_dir in self.agents_dir.iterdir():
             if not agent_dir.is_dir() or not (agent_dir / "manifest.yaml").exists():
                 continue
             manifest = self._load_manifest(agent_dir)
             if manifest.credential_policy == "shared":
-                self._copy_shared_codex_auth(agent_dir)
+                agent_dirs.append(agent_dir)
+                if manifest.data_host_path and manifest.status != "discovered":
+                    self._require_managed_container(manifest)
+                    previous = self.docker.read_file(
+                        manifest.container_name, "/opt/data/.codex/auth.json"
+                    )
+                    try:
+                        self.docker.write_file(
+                            manifest.container_name,
+                            "/opt/data/.codex/auth.json",
+                            canonical.encode(),
+                        )
+                    except Exception:
+                        for container_name, old_content in reversed(runtime_updates):
+                            if old_content is not None:
+                                try:
+                                    self.docker.write_file(
+                                        container_name,
+                                        "/opt/data/.codex/auth.json",
+                                        old_content,
+                                    )
+                                except Exception:
+                                    pass
+                        raise
+                    runtime_updates.append((manifest.container_name, previous))
+        self._atomic_write(
+            self.credentials_dir / "openai-codex.json",
+            canonical,
+            mode=0o600,
+        )
+        for agent_dir in agent_dirs:
+            self._copy_shared_codex_auth(agent_dir)
         self._audit("credential.update", "shared:openai-codex")
         return {"provider": "openai-codex", "configured": True}
 

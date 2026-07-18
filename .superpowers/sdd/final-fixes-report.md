@@ -75,3 +75,40 @@ exit 0
 ```
 
 Docker E2E, full TestClient, and frontend Node-container gates remain pending.
+
+## Archive and external Codex hardening
+
+Docker archive reads now reject a declared or streamed archive above 1 MiB,
+members above 256 KiB, multiple/unexpected paths, links, directories, and
+decompression expansion beyond the member cap. Docker writes are restricted
+to a bounded regular `auth.json` archive at `/opt/data/.codex`.
+
+Shared Codex adoption writes the current private shared auth into the renamed,
+authorized source container before starting the replacement gateway. Later
+rotation updates only label-verified managed external runtimes, rolls back
+previous runtime writes on failure where prior content exists, and commits
+Fleet private/global copies only after runtime writes succeed. Ordinary
+Fleet-owned data remains updated through its private bind and is not sent
+through Docker archive writes.
+
+`/opt/data` bind sources are canonicalized and symlink-checked when visible,
+but existence cannot be required: Docker reports paths in the daemon host
+namespace, while the isolated Supervisor intentionally does not mount
+arbitrary host data trees. Requiring `Path.exists()` inside the Supervisor
+would reject valid daemon-host binds and weaken the isolation boundary.
+
+Fresh bounded evidence:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_docker_backend.py \
+  tests/hermes_cli/test_fleet_core.py
+33 passed, 1 warning in 0.64s
+
+$ PYTHONDONTWRITEBYTECODE=1 .venv-fleet/bin/python -c \
+  'import hermes_cli.fleet.docker_backend, hermes_cli.fleet.manager'
+exit 0
+
+$ git diff --check
+exit 0
+```

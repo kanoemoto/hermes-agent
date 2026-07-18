@@ -6,6 +6,7 @@ import tarfile
 from pathlib import Path
 
 import httpx
+import pytest
 
 
 def test_create_container_uses_fixed_image_labels_limits_and_allowed_mounts(tmp_path):
@@ -137,3 +138,89 @@ def test_read_file_uses_docker_archive_without_host_path_access():
         transport=httpx.MockTransport(handler), base_url="http://docker"
     ))
     assert backend.read_file("hermes", "/opt/data/config.yaml") == content
+
+
+def test_read_file_rejects_oversized_archive_header():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(lambda request: httpx.Response(
+            200, headers={"Content-Length": str(1024 * 1024 + 1)}, content=b"x"
+        )), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="archive exceeds"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+def test_read_file_rejects_chunked_archive_over_limit():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    class OversizedStream(httpx.SyncByteStream):
+        def __iter__(self):
+            yield b"x" * (1024 * 1024)
+            yield b"x"
+
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, stream=OversizedStream())
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="archive exceeds"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+def test_read_file_rejects_member_over_limit():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    payload = io.BytesIO()
+    content = b"x" * (256 * 1024 + 1)
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        member = tarfile.TarInfo("config.yaml")
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=payload.getvalue())
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="member exceeds"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+@pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.DIRTYPE])
+def test_read_file_rejects_non_regular_archive_member(kind):
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        member = tarfile.TarInfo("config.yaml")
+        member.type = kind
+        member.linkname = "other"
+        archive.addfile(member)
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=payload.getvalue())
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="regular file"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+def test_write_file_puts_bounded_regular_archive_at_exact_directory():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    captured = {}
+    def handler(request):
+        captured["request"] = request
+        return httpx.Response(200)
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    ))
+    backend.write_file("hermes", "/opt/data/.codex/auth.json", b'{"ok":true}')
+    request = captured["request"]
+    assert request.method == "PUT"
+    assert request.url.params["path"] == "/opt/data/.codex"
+    with tarfile.open(fileobj=io.BytesIO(request.content), mode="r:") as archive:
+        member = archive.getmembers()[0]
+        assert member.name == "auth.json"
+        assert member.isfile()
