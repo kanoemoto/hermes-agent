@@ -42,7 +42,9 @@ class DockerBackend(Protocol):
     def environment(self, name: str) -> dict[str, str]: ...
     def read_file(self, name: str, path: str) -> bytes | None: ...
     def write_file(self, name: str, path: str, content: bytes) -> None: ...
-    def delete_file(self, name: str, path: str) -> None: ...
+    def delete_codex_auth(
+        self, *, data_host_path: Path, agent_id: str
+    ) -> None: ...
 
 
 class FleetManager:
@@ -228,8 +230,13 @@ class FleetManager:
                 )
                 try:
                     if previous_auth is None:
-                        self.docker.delete_file(
-                            restore_target, "/opt/data/.codex/auth.json"
+                        restored_info = self.docker.inspect(restore_target)
+                        restored_path = self._data_bind_source(restored_info)
+                        if restored_path != Path(original_manifest.data_host_path or ""):
+                            raise PermissionError("adoption data bind changed during rollback")
+                        self.docker.delete_codex_auth(
+                            data_host_path=restored_path,
+                            agent_id=agent_id,
                         )
                     else:
                         self.docker.write_file(
@@ -400,7 +407,10 @@ class FleetManager:
                         private.read_bytes() if private.exists() else None
                     )
                     if manifest.data_host_path and manifest.status != "discovered":
-                        self._require_managed_container(manifest)
+                        info = self._require_managed_container(manifest)
+                        current_path = self._data_bind_source(info)
+                        if current_path != Path(manifest.data_host_path):
+                            raise PermissionError("managed data bind changed before rotation")
                         previous = self.docker.read_file(
                             manifest.container_name, "/opt/data/.codex/auth.json"
                         )
@@ -417,8 +427,18 @@ class FleetManager:
             for container_name, old_content in reversed(runtime_updates):
                 try:
                     if old_content is None:
-                        self.docker.delete_file(
-                            container_name, "/opt/data/.codex/auth.json"
+                        rollback_manifest = next(
+                            self._load_manifest(path)
+                            for path in agent_dirs
+                            if self._load_manifest(path).container_name == container_name
+                        )
+                        info = self._require_managed_container(rollback_manifest)
+                        current_path = self._data_bind_source(info)
+                        if current_path != Path(rollback_manifest.data_host_path or ""):
+                            raise PermissionError("managed data bind changed during rollback")
+                        self.docker.delete_codex_auth(
+                            data_host_path=current_path,
+                            agent_id=rollback_manifest.id,
                         )
                     else:
                         self.docker.write_file(

@@ -4,6 +4,8 @@ import json
 import os
 import io
 import tarfile
+import uuid
+import re
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -292,26 +294,58 @@ class DockerEngineBackend:
         )
         response.raise_for_status()
 
-    def delete_file(self, name: str, path: str) -> None:
-        if path != "/opt/data/.codex/auth.json":
-            raise ValueError("unsupported container delete path")
-        create = self.client.post(
-            f"/containers/{quote(name, safe='')}/exec",
-            json={
-                "AttachStdout": False,
-                "AttachStderr": False,
-                "Cmd": ["rm", "-f", "--", path],
-            },
+    def delete_codex_auth(self, *, data_host_path: Path, agent_id: str) -> None:
+        source = Path(data_host_path)
+        if not source.is_absolute() or source != Path(os.path.normpath(str(source))):
+            raise ValueError("maintenance data source must be canonical and absolute")
+        if not re.fullmatch(r"[a-z][a-z0-9-]{1,47}", agent_id):
+            raise ValueError("invalid maintenance agent id")
+        protected = (
+            Path("/"), Path("/boot"), Path("/dev"), Path("/etc"), Path("/proc"),
+            Path("/root"), Path("/run"), Path("/sys"), Path("/usr"), Path("/var"),
         )
-        create.raise_for_status()
-        exec_id = str(create.json()["Id"])
-        start = self.client.post(f"/exec/{quote(exec_id, safe='')}/start", json={"Detach": True})
-        start.raise_for_status()
-        result = self.client.get(f"/exec/{quote(exec_id, safe='')}/json")
-        result.raise_for_status()
-        body = result.json()
-        if body.get("Running") or body.get("ExitCode") != 0:
-            raise RuntimeError("container credential deletion failed")
+        if any(source == path or path in source.parents for path in protected[1:]) or source == Path("/"):
+            raise ValueError("unsafe maintenance data source")
+        helper = f"hermes-fleet-maint-{agent_id}-{uuid.uuid4().hex[:12]}"
+        payload = {
+            "Image": self.image,
+            "Cmd": ["rm", "-f", "--", "/data/.codex/auth.json"],
+            "Labels": {
+                FLEET_LABEL: "maintenance",
+                AGENT_ID_LABEL: agent_id,
+            },
+            "HostConfig": {
+                "Binds": [f"{source}:/data:rw"],
+                "NetworkMode": "none",
+                "RestartPolicy": {"Name": "no"},
+            },
+        }
+        created = False
+        try:
+            response = self.client.post(
+                "/containers/create",
+                params={"name": helper},
+                json=payload,
+            )
+            response.raise_for_status()
+            created = True
+            self.client.post(
+                f"/containers/{quote(helper, safe='')}/start"
+            ).raise_for_status()
+            waited = self.client.post(
+                f"/containers/{quote(helper, safe='')}/wait",
+                params={"condition": "not-running"},
+                timeout=30.0,
+            )
+            waited.raise_for_status()
+            if int(waited.json().get("StatusCode", -1)) != 0:
+                raise RuntimeError("Fleet maintenance helper failed")
+        finally:
+            if created:
+                self.client.delete(
+                    f"/containers/{quote(helper, safe='')}",
+                    params={"force": "true", "v": "false"},
+                ).raise_for_status()
 
     def _host_path(self, local_path: Path) -> Path:
         relative = local_path.resolve().relative_to(self.local_fleet_root.resolve())

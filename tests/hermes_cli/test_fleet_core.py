@@ -71,8 +71,8 @@ class FakeDocker:
     def write_file(self, name: str, path: str, content: bytes) -> None:
         self.actions.append(("write_file", f"{name}:{path}:{content.decode()}"))
 
-    def delete_file(self, name: str, path: str) -> None:
-        self.actions.append(("delete_file", f"{name}:{path}"))
+    def delete_codex_auth(self, *, data_host_path: Path, agent_id: str) -> None:
+        self.actions.append(("delete_codex_auth", f"{agent_id}:{data_host_path}"))
 
 
 @pytest.fixture
@@ -294,6 +294,9 @@ def test_codex_rotation_updates_managed_imported_external_runtime(manager, tmp_p
     manifest = fleet._load_manifest(fleet.agents_dir / "research")
     manifest.data_host_path = "/home/hermes/external"
     fleet._write_manifest(fleet.agents_dir / "research", manifest)
+    docker.containers["hermes-research"]["mounts"] = [
+        {"type": "bind", "source": "/home/hermes/external", "destination": "/opt/data"}
+    ]
     source = tmp_path / "auth.json"
     source.write_text(json.dumps({
         "tokens": {"access_token": "rotated-secret", "refresh_token": "refresh"}
@@ -317,6 +320,9 @@ def test_codex_rotation_global_failure_deletes_new_external_auth(
     manifest = fleet._load_manifest(fleet.agents_dir / "research")
     manifest.data_host_path = "/home/hermes/external"
     fleet._write_manifest(fleet.agents_dir / "research", manifest)
+    docker.containers["hermes-research"]["mounts"] = [
+        {"type": "bind", "source": "/home/hermes/external", "destination": "/opt/data"}
+    ]
     real_read = docker.read_file
     docker.read_file = lambda name, path: (
         None if path.endswith("auth.json") else real_read(name, path)
@@ -339,7 +345,7 @@ def test_codex_rotation_global_failure_deletes_new_external_auth(
     with pytest.raises(OSError, match="global write failed"):
         fleet.import_codex_auth(source)
 
-    assert ("delete_file", "hermes-research:/opt/data/.codex/auth.json") in docker.actions
+    assert ("delete_codex_auth", "research:/home/hermes/external") in docker.actions
     assert not (fleet.credentials_dir / "openai-codex.json").exists()
 
 
@@ -475,6 +481,10 @@ def test_adopt_failure_restores_original_container_and_discovered_manifest(manag
             memory_mb=1536,
         )
     )
+    real_read = docker.read_file
+    docker.read_file = lambda name, path: (
+        None if path.endswith("auth.json") else real_read(name, path)
+    )
     real_create = docker.create
 
     def partial_create(*args, **kwargs):
@@ -489,6 +499,7 @@ def test_adopt_failure_restores_original_container_and_discovered_manifest(manag
     assert docker.containers["hermes"]["labels"] == original["labels"]
     assert fleet._load_manifest(fleet.agents_dir / "wiki").status == "discovered"
     assert not any(name.startswith("hermes.fleet-adopt-") for name in docker.containers)
+    assert ("delete_codex_auth", "wiki:/home/hermes/.hermes") in docker.actions
 
 
 def test_create_removes_container_when_final_manifest_write_fails(manager, monkeypatch):

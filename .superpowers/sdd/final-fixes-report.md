@@ -40,6 +40,32 @@ $ git diff --check
 exit 0
 ```
 
+## Shared-bind absence rollback helper
+
+Adoption and rotation continue to snapshot and roll back shared-bind mutation;
+the original data is not described as untouched. Prior absence is restored by
+a daemon-side ephemeral helper whose API accepts only the validated data host
+path and agent ID. It mounts exactly that directory at `/data`, uses network
+`none`, restart `no`, Fleet maintenance labels, a collision-resistant exact
+name, and fixed argv `rm -f -- /data/.codex/auth.json`. It waits synchronously
+with a bounded timeout, checks the exit code, and removes the exact helper in
+`finally`. The former generic exec deletion path was removed.
+
+Manager call sites re-inspect and revalidate the current `/opt/data` bind
+against the manifest immediately before invoking the helper. Focused tests
+cover helper payload/lifecycle/cleanup, unsafe source rejection, adoption
+failure with prior absence, and rotation failure with prior absence.
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_docker_backend.py \
+  tests/hermes_cli/test_fleet_core.py
+38 passed, 1 warning in 0.64s
+
+$ git diff --check
+exit 0
+```
+
 ## Strict tar and full rollback follow-up
 
 Archive parsing now accepts only ordinary uncompressed tar (`r:`), parses

@@ -224,23 +224,46 @@ def test_read_file_rejects_second_member_without_scanning_rest():
         backend.read_file("hermes", "/opt/data/config.yaml")
 
 
-def test_delete_file_uses_fixed_exec_command():
+def test_delete_codex_auth_uses_isolated_helper_and_always_removes_it():
     from hermes_cli.fleet.docker_backend import DockerEngineBackend
 
     requests = []
     def handler(request):
         requests.append(request)
-        if request.url.path == "/containers/hermes/exec":
-            return httpx.Response(201, json={"Id": "exec-id"})
-        if request.url.path == "/exec/exec-id/json":
-            return httpx.Response(200, json={"Running": False, "ExitCode": 0})
+        if request.url.path == "/containers/create":
+            return httpx.Response(201, json={"Id": "helper"})
+        if request.url.path.endswith("/wait"):
+            return httpx.Response(200, json={"StatusCode": 0})
         return httpx.Response(200)
     backend = DockerEngineBackend(client=httpx.Client(
         transport=httpx.MockTransport(handler), base_url="http://docker"
     ))
-    backend.delete_file("hermes", "/opt/data/.codex/auth.json")
+    backend.delete_codex_auth(
+        data_host_path=Path("/home/hermes/external"), agent_id="wiki"
+    )
     body = json.loads(requests[0].content)
-    assert body["Cmd"] == ["rm", "-f", "--", "/opt/data/.codex/auth.json"]
+    assert body["Cmd"] == ["rm", "-f", "--", "/data/.codex/auth.json"]
+    assert body["HostConfig"] == {
+        "Binds": ["/home/hermes/external:/data:rw"],
+        "NetworkMode": "none",
+        "RestartPolicy": {"Name": "no"},
+    }
+    assert requests[-1].method == "DELETE"
+    assert requests[-1].url.params["force"] == "true"
+
+
+def test_delete_codex_auth_rejects_unsafe_source_without_docker_call():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    calls = []
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: calls.append(request) or httpx.Response(500)
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="canonical"):
+        backend.delete_codex_auth(data_host_path=Path("relative"), agent_id="wiki")
+    assert calls == []
 
 
 @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.DIRTYPE])
