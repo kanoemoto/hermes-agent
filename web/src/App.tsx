@@ -31,6 +31,7 @@ import {
   FolderOpen,
   FileText,
   Globe,
+  Boxes,
   Heart,
   KeyRound,
   Menu,
@@ -91,6 +92,11 @@ import ChannelsPage from "@/pages/ChannelsPage";
 import WebhooksPage from "@/pages/WebhooksPage";
 import SystemPage from "@/pages/SystemPage";
 import ChatPage from "@/pages/ChatPage";
+import FleetPage from "@/pages/FleetPage";
+import FleetAgentPage from "@/pages/FleetAgentPage";
+import FleetBuilderPage from "@/pages/FleetBuilderPage";
+import FleetCredentialsPage from "@/pages/FleetCredentialsPage";
+import FleetImportPage from "@/pages/FleetImportPage";
 import { LanguageSwitcher } from "@/components/LanguageSwitcher";
 import { ThemeSwitcher } from "@/components/ThemeSwitcher";
 import { useI18n } from "@/i18n";
@@ -132,6 +138,11 @@ const CHAT_NAV_ITEM: NavItem = {
  */
 const BUILTIN_ROUTES_CORE: Record<string, ComponentType> = {
   "/": RootRedirect,
+  "/fleet": FleetPage,
+  "/fleet/new": FleetBuilderPage,
+  "/fleet/credentials": FleetCredentialsPage,
+  "/fleet/import": FleetImportPage,
+  "/fleet/:agentId": FleetAgentPage,
   "/sessions": SessionsPage,
   "/files": FilesPage,
   "/analytics": AnalyticsPage,
@@ -161,6 +172,7 @@ function ChatRouteSink() {
 }
 
 const BUILTIN_NAV_REST: NavItem[] = [
+  { path: "/fleet", label: "Agent Fleet", icon: Boxes },
   {
     path: "/sessions",
     labelKey: "sessions",

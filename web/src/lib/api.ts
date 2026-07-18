@@ -18,6 +18,12 @@ export const HERMES_BASE_PATH = readBasePath();
 const BASE = HERMES_BASE_PATH;
 
 import type { DashboardTheme } from "@/themes/types";
+import type {
+  CreateFleetAgent,
+  FleetAgent,
+  FleetHost,
+  ImportFleetAgent,
+} from "@/lib/fleet";
 
 // Ephemeral session token for protected endpoints.
 // Injected into index.html by the server — never fetched via API.
@@ -311,6 +317,65 @@ function appendProfileParam(url: string, profile?: string): string {
 }
 
 export const api = {
+  getFleetAgents: () =>
+    fetchJSON<{ agents: FleetAgent[] }>("/api/fleet/agents"),
+  getFleetAgent: (id: string) =>
+    fetchJSON<FleetAgent>(`/api/fleet/agents/${encodeURIComponent(id)}`),
+  getFleetHost: () => fetchJSON<FleetHost>("/api/fleet/host"),
+  getFleetCredentials: () =>
+    fetchJSON<{
+      providers: Array<{ provider: string; configured: boolean }>;
+    }>("/api/fleet/credentials"),
+  setFleetCredential: (provider: string, secret: string) =>
+    fetchJSON<{ provider: string; configured: boolean }>(
+      `/api/fleet/credentials/${encodeURIComponent(provider)}`,
+      {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ secret }),
+      },
+    ),
+  importFleetCodexAuth: () =>
+    fetchJSON<{ provider: string; configured: boolean }>(
+      "/api/fleet/credentials/openai-codex/import",
+      { method: "POST" },
+    ),
+  createFleetAgent: (request: CreateFleetAgent) =>
+    fetchJSON<FleetAgent>("/api/fleet/agents", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    }),
+  importFleetAgent: (request: ImportFleetAgent) =>
+    fetchJSON<FleetAgent>("/api/fleet/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request),
+    }),
+  adoptFleetAgent: (id: string) =>
+    fetchJSON<FleetAgent>(
+      `/api/fleet/agents/${encodeURIComponent(id)}/adopt`,
+      { method: "POST" },
+    ),
+  fleetLifecycle: (id: string, action: "start" | "stop" | "restart") =>
+    fetchJSON<FleetAgent>(
+      `/api/fleet/agents/${encodeURIComponent(id)}/${action}`,
+      { method: "POST" },
+    ),
+  deleteFleetAgent: (id: string) =>
+    fetchJSON<{ id: string; status: "quarantined"; deleted_at: string }>(
+      `/api/fleet/agents/${encodeURIComponent(id)}`,
+      { method: "DELETE" },
+    ),
+  restoreFleetAgent: (id: string) =>
+    fetchJSON<FleetAgent>(
+      `/api/fleet/agents/${encodeURIComponent(id)}/restore`,
+      { method: "POST" },
+    ),
+  getFleetLogs: (id: string, tail = 200) =>
+    fetchJSON<{ lines: string[] }>(
+      `/api/fleet/agents/${encodeURIComponent(id)}/logs?tail=${tail}`,
+    ),
   getStatus: () => fetchJSON<StatusResponse>("/api/status"),
   /**
    * Identity probe for the dashboard auth gate (Phase 7).
