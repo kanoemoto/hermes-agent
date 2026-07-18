@@ -66,6 +66,14 @@ status remained exactly `created`, the exact helper-name query was empty, and
 the target and temporary directory were removed. No production container was
 addressed.
 
+## Final API fixture alignment
+
+The two create-agent secret-redaction API fixtures now include the required
+supported runtime selection (`openrouter` / `openai/gpt-5-mini`). Their prior
+422 responses were request-validation failures caused solely by the stale
+payload shape. The exact external TestClient rerun was interrupted; the parent
+runner owns the final external focused-suite evidence.
+
 ## Shared-bind absence rollback helper
 
 Adoption and rotation continue to snapshot and roll back shared-bind mutation;
