@@ -309,18 +309,27 @@ class DockerEngineBackend:
         helper = f"hermes-fleet-maint-{agent_id}-{uuid.uuid4().hex[:12]}"
         payload = {
             "Image": self.image,
-            "Cmd": ["rm", "-f", "--", "/data/.codex/auth.json"],
+            "Entrypoint": ["/bin/rm"],
+            "Cmd": ["-f", "--", "/data/.codex/auth.json"],
             "Labels": {
                 FLEET_LABEL: "maintenance",
                 AGENT_ID_LABEL: agent_id,
             },
             "HostConfig": {
-                "Binds": [f"{source}:/data:rw"],
+                "Mounts": [
+                    {
+                        "Type": "bind",
+                        "Source": str(source),
+                        "Target": "/data",
+                        "ReadOnly": False,
+                    }
+                ],
                 "NetworkMode": "none",
                 "RestartPolicy": {"Name": "no"},
             },
         }
         created = False
+        primary_error: Exception | None = None
         try:
             response = self.client.post(
                 "/containers/create",
@@ -340,12 +349,23 @@ class DockerEngineBackend:
             waited.raise_for_status()
             if int(waited.json().get("StatusCode", -1)) != 0:
                 raise RuntimeError("Fleet maintenance helper failed")
+        except Exception as exc:
+            primary_error = exc
+            raise
         finally:
             if created:
-                self.client.delete(
-                    f"/containers/{quote(helper, safe='')}",
-                    params={"force": "true", "v": "false"},
-                ).raise_for_status()
+                try:
+                    self.client.delete(
+                        f"/containers/{quote(helper, safe='')}",
+                        params={"force": "true", "v": "false"},
+                    ).raise_for_status()
+                except Exception as cleanup_error:
+                    if primary_error is not None:
+                        raise ExceptionGroup(
+                            "Fleet maintenance failed and helper cleanup also failed",
+                            [primary_error, RuntimeError("Fleet helper cleanup failed")],
+                        ) from cleanup_error
+                    raise
 
     def _host_path(self, local_path: Path) -> Path:
         relative = local_path.resolve().relative_to(self.local_fleet_root.resolve())

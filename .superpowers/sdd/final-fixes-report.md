@@ -40,6 +40,32 @@ $ git diff --check
 exit 0
 ```
 
+## Helper image runtime semantics
+
+The maintenance helper now overrides the image with exact entrypoint
+`["/bin/rm"]` and command `["-f", "--", "/data/.codex/auth.json"]`. Its
+validated source uses a structured Docker bind mount targeting `/data` with
+`ReadOnly: false`; there is no `User`, environment, caller command, network,
+restart, or extra capability surface. When primary work and cleanup both fail,
+an `ExceptionGroup` retains the original HTTP failure plus a path/secret-free
+cleanup error.
+
+Fresh bounded units:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_docker_backend.py \
+  tests/hermes_cli/test_fleet_core.py
+39 passed, 1 warning in 0.71s
+```
+
+Real isolated Docker evidence used `ai-agents/hermes:fleet-e2e`, a randomized
+stopped `fleet-e2e-helper-target-*`, and a `mktemp` bind owned by host UID
+1000. The backend helper deleted the mode-0600 sentinel auth file, the target
+status remained exactly `created`, the exact helper-name query was empty, and
+the target and temporary directory were removed. No production container was
+addressed.
+
 ## Shared-bind absence rollback helper
 
 Adoption and rotation continue to snapshot and roll back shared-bind mutation;

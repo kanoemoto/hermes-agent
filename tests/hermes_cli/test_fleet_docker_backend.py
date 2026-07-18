@@ -242,12 +242,20 @@ def test_delete_codex_auth_uses_isolated_helper_and_always_removes_it():
         data_host_path=Path("/home/hermes/external"), agent_id="wiki"
     )
     body = json.loads(requests[0].content)
-    assert body["Cmd"] == ["rm", "-f", "--", "/data/.codex/auth.json"]
+    assert body["Entrypoint"] == ["/bin/rm"]
+    assert body["Cmd"] == ["-f", "--", "/data/.codex/auth.json"]
     assert body["HostConfig"] == {
-        "Binds": ["/home/hermes/external:/data:rw"],
+        "Mounts": [{
+            "Type": "bind",
+            "Source": "/home/hermes/external",
+            "Target": "/data",
+            "ReadOnly": False,
+        }],
         "NetworkMode": "none",
         "RestartPolicy": {"Name": "no"},
     }
+    assert "Env" not in body
+    assert "User" not in body
     assert requests[-1].method == "DELETE"
     assert requests[-1].url.params["force"] == "true"
 
@@ -264,6 +272,27 @@ def test_delete_codex_auth_rejects_unsafe_source_without_docker_call():
     with pytest.raises(ValueError, match="canonical"):
         backend.delete_codex_auth(data_host_path=Path("relative"), agent_id="wiki")
     assert calls == []
+
+
+def test_delete_codex_auth_preserves_primary_when_cleanup_also_fails():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    def handler(request):
+        if request.url.path == "/containers/create":
+            return httpx.Response(201, json={"Id": "helper"})
+        return httpx.Response(500)
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    ))
+    with pytest.raises(ExceptionGroup) as caught:
+        backend.delete_codex_auth(
+            data_host_path=Path("/home/hermes/external"), agent_id="wiki"
+        )
+    assert any(isinstance(error, httpx.HTTPStatusError) for error in caught.value.exceptions)
+    assert any(
+        isinstance(error, RuntimeError) and str(error) == "Fleet helper cleanup failed"
+        for error in caught.value.exceptions
+    )
 
 
 @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.DIRTYPE])
