@@ -20,16 +20,13 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOME}/.hermes-fleet:/fleet
       - ${HOME}/.codex:/shared-codex:ro
-      - fleet-runtime:/run/hermes-fleet
+      - ${HOME}/.hermes-fleet/runtime:/run/hermes-fleet
 
   hermes:
     image: ai-agents/hermes:fleet-console-v1
     environment:
       HERMES_FLEET_SOCKET: /run/hermes-fleet/supervisor.sock
     volumes:
-      - fleet-runtime:/run/hermes-fleet
+      - ${HOME}/.hermes-fleet/runtime:/run/hermes-fleet
     depends_on:
       - fleet-supervisor
-
-volumes:
-  fleet-runtime:
