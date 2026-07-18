@@ -3,7 +3,7 @@ export type FleetTemplate =
   | "general"
   | "wiki-writer"
   | "read-only-researcher";
-export type CredentialPolicy = "shared" | "override";
+export type CredentialPolicy = "shared";
 export type MountMode = "ro" | "rw" | "none";
 
 export interface FleetAgent {
@@ -48,9 +48,14 @@ export interface CreateFleetAgent {
   memory_mb: number;
 }
 
-export interface ImportFleetAgent
-  extends Omit<CreateFleetAgent, "telegram_token"> {
+export interface ImportFleetAgent {
+  id: string;
+  name: string;
+  template: FleetTemplate;
   container_name: string;
+  mounts: Record<string, MountMode>;
+  cpu_limit: number;
+  memory_mb: number;
 }
 
 export function createRefreshGate(): {

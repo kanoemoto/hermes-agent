@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 AgentTemplate = Literal["general", "wiki-writer", "read-only-researcher"]
-CredentialPolicy = Literal["shared", "override"]
+CredentialPolicy = Literal["shared"]
 MountMode = Literal["ro", "rw", "none"]
 ModelProvider = Literal["openrouter", "openai", "anthropic", "openai-codex"]
 
@@ -42,9 +42,6 @@ class ImportAgentRequest(BaseModel):
     name: str = Field(min_length=1, max_length=80)
     template: AgentTemplate
     container_name: str = Field(min_length=1, max_length=128)
-    credential_policy: CredentialPolicy = "shared"
-    provider: ModelProvider
-    model: str = Field(min_length=1, max_length=160)
     mounts: dict[str, MountMode] = Field(default_factory=dict)
     cpu_limit: float = Field(default=1.0, ge=0.25, le=4.0)
     memory_mb: int = Field(default=1024, ge=256, le=4096)

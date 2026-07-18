@@ -38,6 +38,10 @@ def test_fleet_compose_mounts_codex_source_read_only():
     volumes = compose["services"]["fleet-supervisor"]["volumes"]
 
     assert "${HOME}/.codex:/shared-codex:ro" in volumes
+    supervisor = _compose()["services"]["fleet-supervisor"]
+    assert "user" not in supervisor
+    assert "entrypoint" not in supervisor
+    assert supervisor["command"] == ["python", "-m", "hermes_cli.fleet.supervisor"]
 
 
 def test_fleet_compose_pins_dashboard_to_fleet_enabled_image():

@@ -46,3 +46,32 @@ FastAPI TestClient suite still requires execution outside the managed sandbox;
 the escalated attempt was interrupted. No Docker image was rebuilt and no
 production or E2E container was touched.
 
+## Remaining Important findings wave
+
+- Adoption re-inspects and revalidates `/opt/data` immediately before rename
+  and requires equality with the discovered manifest path.
+- Imported provider/model and Codex auth are read through Docker's bounded
+  archive API, never browser input or direct arbitrary host-path access.
+- Creation seeds every configured shared provider key and Codex auth before
+  Docker create; the unimplemented override policy was removed.
+- Supervisor Compose no longer overrides `user` or `entrypoint`, allowing
+  `/init` to perform UID/GID preflight before the wrapper launches Python.
+
+Fresh bounded evidence:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_core.py \
+  tests/hermes_cli/test_fleet_docker_backend.py \
+  tests/hermes_cli/test_fleet_compose.py
+31 passed, 1 warning in 0.68s
+
+$ PYTHONDONTWRITEBYTECODE=1 .venv-fleet/bin/python -c \
+  'import hermes_cli.fleet.docker_backend, hermes_cli.fleet.manager, hermes_cli.fleet.models'
+exit 0
+
+$ git diff --check
+exit 0
+```
+
+Docker E2E, full TestClient, and frontend Node-container gates remain pending.

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import io
+import tarfile
 from pathlib import Path
 
 import httpx
@@ -114,3 +116,24 @@ def test_inspect_normalizes_engine_response():
             }
         ],
     }
+
+
+def test_read_file_uses_docker_archive_without_host_path_access():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    archive_bytes = io.BytesIO()
+    with tarfile.open(fileobj=archive_bytes, mode="w") as archive:
+        content = b"model:\n  provider: openai\n  default: gpt-5\n"
+        member = tarfile.TarInfo("config.yaml")
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/containers/hermes/archive"
+        assert request.url.params["path"] == "/opt/data/config.yaml"
+        return httpx.Response(200, content=archive_bytes.getvalue())
+
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    ))
+    assert backend.read_file("hermes", "/opt/data/config.yaml") == content

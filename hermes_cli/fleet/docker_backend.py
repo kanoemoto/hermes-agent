@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 import os
+import io
+import tarfile
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
@@ -223,6 +225,23 @@ class DockerEngineBackend:
             if separator:
                 values[key] = value
         return values
+
+    def read_file(self, name: str, path: str) -> bytes | None:
+        response = self.client.get(
+            f"/containers/{quote(name, safe='')}/archive",
+            params={"path": path},
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        with tarfile.open(fileobj=io.BytesIO(response.content), mode="r:*") as archive:
+            members = [member for member in archive.getmembers() if member.isfile()]
+            if len(members) != 1:
+                raise ValueError(f"container path {path!r} did not resolve to one file")
+            extracted = archive.extractfile(members[0])
+            if extracted is None:
+                return None
+            return extracted.read()
 
     def _host_path(self, local_path: Path) -> Path:
         relative = local_path.resolve().relative_to(self.local_fleet_root.resolve())

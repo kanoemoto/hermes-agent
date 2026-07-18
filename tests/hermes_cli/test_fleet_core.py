@@ -61,6 +61,13 @@ class FakeDocker:
             "OPENROUTER_API_KEY": "shared-key",
         }
 
+    def read_file(self, name: str, path: str) -> bytes | None:
+        if path == "/opt/data/config.yaml":
+            return b"model:\n  provider: openai-codex\n  default: gpt-5.4\n"
+        if path == "/opt/data/.codex/auth.json":
+            return json.dumps({"tokens": {"access_token": "imported-codex-sentinel", "refresh_token": "refresh"}}).encode()
+        return None
+
 
 @pytest.fixture
 def manager(tmp_path):
@@ -115,6 +122,22 @@ def test_create_agent_writes_private_state_without_returning_token(manager):
         "provider": "openai-codex",
         "default": "gpt-5.4",
     }
+
+
+def test_create_seeds_all_existing_shared_credentials_before_docker(manager):
+    fleet, docker = manager
+    fleet.set_shared_credential("openrouter", "or-sentinel")
+    fleet.set_shared_credential("anthropic", "anthropic-sentinel")
+    source = fleet.root / "codex.json"
+    source.write_text(json.dumps({"access_token": "codex-sentinel", "refresh_token": "refresh"}))
+    fleet.import_codex_auth(source)
+
+    fleet.create_agent(_request())
+
+    secrets = (fleet.agents_dir / "research" / "secrets.env").read_text()
+    assert "OPENROUTER_API_KEY=or-sentinel" in secrets
+    assert "ANTHROPIC_API_KEY=anthropic-sentinel" in secrets
+    assert (fleet.agents_dir / "research" / "data" / ".codex" / "auth.json").exists()
 
 
 def test_create_request_rejects_search_only_or_unknown_model_provider():
@@ -296,9 +319,6 @@ def test_discover_existing_agent_keeps_external_data_path_and_requires_adoption(
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            credential_policy="shared",
-            provider="openai-codex",
-            model="gpt-5.4",
             mounts={"/vault": "rw", "/brain-agent": "rw"},
             cpu_limit=1.0,
             memory_mb=1536,
@@ -308,6 +328,7 @@ def test_discover_existing_agent_keeps_external_data_path_and_requires_adoption(
     assert summary.status == "discovered"
     manifest = fleet._load_manifest(fleet.root / "agents" / "wiki")
     assert manifest.data_host_path == "/home/hermes/.hermes"
+    assert (fleet.agents_dir / "wiki" / "data" / ".codex" / "auth.json").exists()
     assert "existing-secret" not in summary.model_dump_json()
     with pytest.raises(PermissionError):
         fleet.lifecycle("wiki", "restart")
@@ -329,9 +350,6 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            credential_policy="shared",
-            provider="openai-codex",
-            model="gpt-5.4",
             mounts={},
             cpu_limit=1.0,
             memory_mb=1536,
@@ -345,6 +363,28 @@ def test_adopt_existing_recreates_container_with_fleet_labels(manager):
     assert ("remove", "hermes.fleet-adopt-wiki") in docker.actions
     assert ("create", "hermes-wiki") not in docker.actions
     assert ("create", "hermes") in docker.actions
+    docker.logs = lambda *args, **kwargs: ["token=imported-codex-sentinel"]
+    assert fleet.logs("wiki") == ["token=[REDACTED]"]
+
+
+def test_adopt_rejects_changed_data_bind_before_rename(manager):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    docker.containers["hermes"] = {
+        "name": "hermes", "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+        "mounts": [{"type": "bind", "source": "/home/hermes/.hermes", "destination": "/opt/data"}],
+    }
+    fleet.import_existing(ImportAgentRequest(
+        id="wiki", name="Wiki", template="wiki-writer", container_name="hermes",
+        mounts={}, cpu_limit=1, memory_mb=1024,
+    ))
+    docker.containers["hermes"]["mounts"][0]["source"] = "/home/hermes/changed"
+
+    with pytest.raises(PermissionError, match="changed"):
+        fleet.adopt_existing("wiki")
+    assert not any(action[0] == "rename" for action in docker.actions)
 
 
 def test_adopt_failure_restores_original_container_and_discovered_manifest(manager):
@@ -364,9 +404,6 @@ def test_adopt_failure_restores_original_container_and_discovered_manifest(manag
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            credential_policy="shared",
-            provider="openai-codex",
-            model="gpt-5.4",
             mounts={},
             cpu_limit=1.0,
             memory_mb=1536,
@@ -419,7 +456,6 @@ def test_import_derives_data_path_and_rejects_unsafe_or_ambiguous_mount(manager)
     }
     request = ImportAgentRequest(
         id="wiki", name="Wiki", template="wiki-writer", container_name="hermes",
-        provider="openai-codex", model="gpt-5.4",
     )
     for mounts in (
         [],
@@ -486,9 +522,6 @@ def test_adopt_manifest_write_failure_restores_original_container(
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            credential_policy="shared",
-            provider="openai-codex",
-            model="gpt-5.4",
             mounts={},
             cpu_limit=1.0,
             memory_mb=1536,
@@ -525,9 +558,6 @@ def test_adopt_backup_removal_failure_restores_original_container(manager):
             name="Wiki Writer",
             template="wiki-writer",
             container_name="hermes",
-            credential_policy="shared",
-            provider="openai-codex",
-            model="gpt-5.4",
             mounts={},
             cpu_limit=1.0,
             memory_mb=1536,

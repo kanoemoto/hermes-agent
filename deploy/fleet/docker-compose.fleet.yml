@@ -3,11 +3,9 @@ services:
     image: ai-agents/hermes:fleet-console-v1
     container_name: hermes-fleet-supervisor
     restart: unless-stopped
-    user: "${HERMES_UID:-1000}:${HERMES_GID:-1000}"
     group_add:
       - "${DOCKER_GID:-988}"
-    entrypoint: ["/opt/hermes/.venv/bin/python"]
-    command: ["-m", "hermes_cli.fleet.supervisor"]
+    command: ["python", "-m", "hermes_cli.fleet.supervisor"]
     environment:
       HERMES_FLEET_ROOT: /fleet
       HERMES_FLEET_HOST_ROOT: ${HOME}/.hermes-fleet
@@ -16,6 +14,7 @@ services:
       HERMES_FLEET_AGENT_IMAGE: ai-agents/hermes:fleet-console-v1
       HERMES_FLEET_NETWORK: ai-agents_ai-agents-net
       HERMES_GID: ${HERMES_GID:-1000}
+      HERMES_UID: ${HERMES_UID:-1000}
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${HOME}/.hermes-fleet:/fleet

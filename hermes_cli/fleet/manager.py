@@ -40,6 +40,7 @@ class DockerBackend(Protocol):
     def stats(self, name: str) -> dict[str, Any]: ...
     def logs(self, name: str, tail: int = 200) -> list[str]: ...
     def environment(self, name: str) -> dict[str, str]: ...
+    def read_file(self, name: str, path: str) -> bytes | None: ...
 
 
 class FleetManager:
@@ -86,6 +87,8 @@ class FleetManager:
                 f"TELEGRAM_BOT_TOKEN={request.telegram_token}\n",
                 mode=0o600,
             )
+            if request.credential_policy == "shared":
+                self._seed_shared_credentials(secrets_file)
             self._write_runtime_config(data_dir, request.provider, request.model)
             manifest = AgentManifest(
                 **request.model_dump(exclude={"telegram_token"}),
@@ -94,8 +97,7 @@ class FleetManager:
                 telegram_username=str(telegram["username"]),
             )
             self._write_manifest(agent_dir, manifest)
-            if request.credential_policy == "shared":
-                self._copy_shared_codex_auth(agent_dir)
+            self._copy_shared_codex_auth(agent_dir)
             info = self.docker.create(
                 manifest,
                 data_dir=data_dir,
@@ -125,6 +127,7 @@ class FleetManager:
         if labels.get("com.docker.compose.project") != "ai-agents":
             raise PermissionError("existing container is not in ai-agents project")
         data_host_path = self._data_bind_source(info)
+        provider, model = self._runtime_model(request.container_name)
         environment = self.docker.environment(request.container_name)
         token = environment.get("TELEGRAM_BOT_TOKEN", "")
         telegram = self.telegram_validator(token)
@@ -144,8 +147,28 @@ class FleetManager:
             "".join(f"{key}={value}\n" for key, value in allowed_env.items()),
             mode=0o600,
         )
+        imported_codex = self.docker.read_file(
+            request.container_name, "/opt/data/.codex/auth.json"
+        )
+        if imported_codex:
+            try:
+                payload = json.loads(imported_codex)
+                tokens = payload.get("tokens") or payload
+                if tokens.get("access_token") and tokens.get("refresh_token"):
+                    destination = agent_dir / "data" / ".codex"
+                    destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+                    self._atomic_write(
+                        destination / "auth.json",
+                        json.dumps(payload, separators=(",", ":")),
+                        mode=0o600,
+                    )
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
         manifest = AgentManifest(
             **request.model_dump(),
+            credential_policy="shared",
+            provider=provider,
+            model=model,
             data_host_path=str(data_host_path),
             telegram_bot_id=str(telegram["bot_id"]),
             telegram_username=str(telegram["username"]),
@@ -166,6 +189,9 @@ class FleetManager:
             raise PermissionError("existing container is not in ai-agents project")
         if (info or {}).get("status") == "running":
             raise ValueError("stop the existing agent before adoption")
+        current_data_path = self._data_bind_source(info)
+        if current_data_path != Path(manifest.data_host_path or ""):
+            raise PermissionError("existing container /opt/data bind changed after import")
         original_name = manifest.container_name
         backup_name = f"{original_name}.fleet-adopt-{agent_id}"
         original_manifest = manifest.model_copy(deep=True)
@@ -391,6 +417,37 @@ class FleetManager:
             source.read_text(encoding="utf-8"),
             mode=0o600,
         )
+
+    def _seed_shared_credentials(self, secrets_file: Path) -> None:
+        values = self._parse_env_file(secrets_file)
+        for provider, env_name in SHARED_CREDENTIAL_ENV.items():
+            source = self.credentials_dir / f"{provider}.secret"
+            if source.exists():
+                values[env_name] = source.read_text(encoding="utf-8")
+        self._atomic_write(
+            secrets_file,
+            "".join(f"{key}={value}\n" for key, value in values.items()),
+            mode=0o600,
+        )
+
+    def _runtime_model(self, container_name: str) -> tuple[str, str]:
+        raw = self.docker.read_file(container_name, "/opt/data/config.yaml")
+        if raw is None:
+            raise ValueError("existing container has no readable Hermes config")
+        try:
+            config = yaml.safe_load(raw.decode("utf-8"))
+            model_config = config["model"]
+            provider = str(model_config["provider"])
+            model = str(model_config.get("default") or model_config["model"])
+            from .models import CreateAgentRequest
+
+            validated = CreateAgentRequest(
+                id="validate", name="validate", template="general",
+                telegram_token="validation-token", provider=provider, model=model,
+            )
+        except (KeyError, TypeError, UnicodeDecodeError, yaml.YAMLError, ValueError) as exc:
+            raise ValueError("existing container has invalid model configuration") from exc
+        return validated.provider, validated.model
 
     def _write_runtime_config(
         self, data_dir: Path, provider: str, model: str
