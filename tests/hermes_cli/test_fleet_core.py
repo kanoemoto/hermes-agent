@@ -361,3 +361,102 @@ def test_create_removes_container_when_final_manifest_write_fails(manager, monke
         fleet.create_agent(_request())
 
     assert "hermes-research" not in docker.containers
+
+
+def test_create_removes_container_when_docker_create_partially_fails(manager):
+    fleet, docker = manager
+    real_create = docker.create
+
+    def partial_create(*args, **kwargs):
+        real_create(*args, **kwargs)
+        raise RuntimeError("start failed")
+
+    docker.create = partial_create
+
+    with pytest.raises(RuntimeError, match="start failed"):
+        fleet.create_agent(_request())
+
+    assert "hermes-research" not in docker.containers
+
+
+def test_adopt_manifest_write_failure_restores_original_container(
+    manager, monkeypatch
+):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    original = {
+        "name": "hermes",
+        "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+    }
+    docker.containers["hermes"] = original.copy()
+    fleet.import_existing(
+        ImportAgentRequest(
+            id="wiki",
+            name="Wiki Writer",
+            template="wiki-writer",
+            container_name="hermes",
+            data_host_path="/home/hermes/.hermes",
+            credential_policy="shared",
+            provider="openai-codex",
+            model="gpt-5.4",
+            mounts={},
+            cpu_limit=1.0,
+            memory_mb=1536,
+        )
+    )
+    monkeypatch.setattr(
+        fleet,
+        "_write_manifest",
+        lambda *args, **kwargs: (_ for _ in ()).throw(OSError("disk full")),
+    )
+
+    with pytest.raises(OSError, match="disk full"):
+        fleet.adopt_existing("wiki")
+
+    assert docker.containers["hermes"]["labels"] == original["labels"]
+    assert fleet._load_manifest(fleet.agents_dir / "wiki").status == "discovered"
+    assert not any(name.startswith("hermes.fleet-adopt-") for name in docker.containers)
+
+
+def test_adopt_backup_removal_failure_restores_original_container(manager):
+    from hermes_cli.fleet.models import ImportAgentRequest
+
+    fleet, docker = manager
+    original = {
+        "name": "hermes",
+        "status": "exited",
+        "labels": {"com.docker.compose.project": "ai-agents"},
+    }
+    docker.containers["hermes"] = original.copy()
+    fleet.import_existing(
+        ImportAgentRequest(
+            id="wiki",
+            name="Wiki Writer",
+            template="wiki-writer",
+            container_name="hermes",
+            data_host_path="/home/hermes/.hermes",
+            credential_policy="shared",
+            provider="openai-codex",
+            model="gpt-5.4",
+            mounts={},
+            cpu_limit=1.0,
+            memory_mb=1536,
+        )
+    )
+    real_action = docker.action
+
+    def fail_backup_remove(name, action):
+        if name == "hermes.fleet-adopt-wiki" and action == "remove":
+            raise RuntimeError("remove failed")
+        return real_action(name, action)
+
+    docker.action = fail_backup_remove
+
+    with pytest.raises(RuntimeError, match="remove failed"):
+        fleet.adopt_existing("wiki")
+
+    assert docker.containers["hermes"]["labels"] == original["labels"]
+    assert fleet._load_manifest(fleet.agents_dir / "wiki").status == "discovered"
+    assert not any(name.startswith("hermes.fleet-adopt-") for name in docker.containers)

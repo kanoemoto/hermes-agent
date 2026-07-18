@@ -75,6 +75,7 @@ class FleetManager:
             raise ValueError(telegram.get("error") or "Telegram token validation failed")
 
         data_dir = agent_dir / "data"
+        container_name = f"hermes-{request.id}"
         agent_dir.mkdir(mode=0o700)
         data_dir.mkdir(mode=0o700)
         secrets_file = agent_dir / "secrets.env"
@@ -87,7 +88,7 @@ class FleetManager:
             )
             manifest = AgentManifest(
                 **request.model_dump(exclude={"telegram_token"}),
-                container_name=f"hermes-{request.id}",
+                container_name=container_name,
                 telegram_bot_id=str(telegram["bot_id"]),
                 telegram_username=str(telegram["username"]),
             )
@@ -103,9 +104,17 @@ class FleetManager:
             manifest.status = str(info.get("status") or "created")
             self._write_manifest(agent_dir, manifest)
         except Exception:
-            if container_created:
+            info = self.docker.inspect(container_name)
+            labels = (info or {}).get("labels") or {}
+            if (
+                container_created
+                or (
+                    labels.get(FLEET_LABEL) == "true"
+                    and labels.get(AGENT_ID_LABEL) == request.id
+                )
+            ):
                 try:
-                    self.docker.action(manifest.container_name, "remove")
+                    self.docker.action(container_name, "remove")
                 except Exception:
                     pass
             shutil.rmtree(agent_dir, ignore_errors=True)
@@ -163,24 +172,38 @@ class FleetManager:
             raise ValueError("stop the existing agent before adoption")
         original_name = manifest.container_name
         backup_name = f"{original_name}.fleet-adopt-{agent_id}"
+        original_manifest = manifest.model_copy(deep=True)
         self.docker.rename(original_name, backup_name)
+        manifest_persisted = False
         try:
             created = self.docker.create(
                 manifest,
                 data_dir=agent_dir / "data",
                 env_file=agent_dir / "secrets.env",
             )
+            manifest.status = str(created.get("status") or "running")
+            self._write_manifest(agent_dir, manifest)
+            manifest_persisted = True
+            self.docker.action(backup_name, "remove")
         except Exception:
-            if self.docker.inspect(original_name):
-                try:
+            if not self.docker.inspect(backup_name):
+                if not manifest_persisted:
+                    self._write_manifest(agent_dir, manifest)
+                manifest_persisted = True
+            else:
+                current = self.docker.inspect(original_name)
+                current_labels = (current or {}).get("labels") or {}
+                if (
+                    current_labels.get(FLEET_LABEL) == "true"
+                    and current_labels.get(AGENT_ID_LABEL) == agent_id
+                ):
                     self.docker.action(original_name, "remove")
+                self.docker.rename(backup_name, original_name)
+                try:
+                    self._write_manifest(agent_dir, original_manifest)
                 except Exception:
                     pass
-            self.docker.rename(backup_name, original_name)
-            raise
-        self.docker.action(backup_name, "remove")
-        manifest.status = str(created.get("status") or "running")
-        self._write_manifest(agent_dir, manifest)
+                raise
         self._audit("agent.adopt", agent_id)
         return self._summary(manifest)
 
