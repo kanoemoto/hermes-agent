@@ -40,6 +40,32 @@ $ git diff --check
 exit 0
 ```
 
+## Strict tar and full rollback follow-up
+
+Archive parsing now accepts only ordinary uncompressed tar (`r:`), parses
+`Content-Length` defensively, and iterates no more than two headers before
+rejecting extra members. Compressed input, malformed tar, oversized streamed
+input, oversized members, and non-regular or unexpected paths fail closed.
+
+A fixed-path Docker exec deletion contract permits rollback of a newly-created
+`/opt/data/.codex/auth.json` without accepting caller-selected commands or
+paths. Adoption restores prior bytes or absence after any later failure.
+Rotation snapshots runtime, global, and private state; on runtime, global, or
+private failure it restores prior bytes or deletes newly-created runtime/files
+before re-raising.
+
+Fresh bounded evidence:
+
+```text
+$ .venv-fleet/bin/python -m pytest -q \
+  tests/hermes_cli/test_fleet_docker_backend.py \
+  tests/hermes_cli/test_fleet_core.py
+37 passed, 1 warning in 0.72s
+
+$ git diff --check
+exit 0
+```
+
 The warning is the pre-existing unwritable pytest cache. Host `npm` is absent,
 so frontend typecheck/build requires the documented Node container. The
 FastAPI TestClient suite still requires execution outside the managed sandbox;

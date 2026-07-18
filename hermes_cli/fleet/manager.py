@@ -42,6 +42,7 @@ class DockerBackend(Protocol):
     def environment(self, name: str) -> dict[str, str]: ...
     def read_file(self, name: str, path: str) -> bytes | None: ...
     def write_file(self, name: str, path: str, content: bytes) -> None: ...
+    def delete_file(self, name: str, path: str) -> None: ...
 
 
 class FleetManager:
@@ -196,6 +197,10 @@ class FleetManager:
         original_name = manifest.container_name
         backup_name = f"{original_name}.fleet-adopt-{agent_id}"
         original_manifest = manifest.model_copy(deep=True)
+        previous_auth = self.docker.read_file(
+            original_name, "/opt/data/.codex/auth.json"
+        )
+        auth_mutated = False
         self.docker.rename(original_name, backup_name)
         manifest_persisted = False
         try:
@@ -206,6 +211,7 @@ class FleetManager:
                     "/opt/data/.codex/auth.json",
                     auth_file.read_bytes(),
                 )
+                auth_mutated = True
             created = self.docker.create(
                 manifest,
                 data_dir=agent_dir / "data",
@@ -216,6 +222,23 @@ class FleetManager:
             manifest_persisted = True
             self.docker.action(backup_name, "remove")
         except Exception:
+            if auth_mutated:
+                restore_target = (
+                    backup_name if self.docker.inspect(backup_name) else original_name
+                )
+                try:
+                    if previous_auth is None:
+                        self.docker.delete_file(
+                            restore_target, "/opt/data/.codex/auth.json"
+                        )
+                    else:
+                        self.docker.write_file(
+                            restore_target,
+                            "/opt/data/.codex/auth.json",
+                            previous_auth,
+                        )
+                except Exception:
+                    pass
             if not self.docker.inspect(backup_name):
                 if not manifest_persisted:
                     self._write_manifest(agent_dir, manifest)
@@ -361,43 +384,62 @@ class FleetManager:
         canonical = json.dumps(payload, separators=(",", ":"))
         agent_dirs: list[Path] = []
         runtime_updates: list[tuple[str, bytes | None]] = []
-        for agent_dir in self.agents_dir.iterdir():
-            if not agent_dir.is_dir() or not (agent_dir / "manifest.yaml").exists():
-                continue
-            manifest = self._load_manifest(agent_dir)
-            if manifest.credential_policy == "shared":
-                agent_dirs.append(agent_dir)
-                if manifest.data_host_path and manifest.status != "discovered":
-                    self._require_managed_container(manifest)
-                    previous = self.docker.read_file(
-                        manifest.container_name, "/opt/data/.codex/auth.json"
+        global_file = self.credentials_dir / "openai-codex.json"
+        file_snapshots: dict[Path, bytes | None] = {
+            global_file: global_file.read_bytes() if global_file.exists() else None
+        }
+        try:
+            for agent_dir in self.agents_dir.iterdir():
+                if not agent_dir.is_dir() or not (agent_dir / "manifest.yaml").exists():
+                    continue
+                manifest = self._load_manifest(agent_dir)
+                if manifest.credential_policy == "shared":
+                    agent_dirs.append(agent_dir)
+                    private = agent_dir / "data" / ".codex" / "auth.json"
+                    file_snapshots[private] = (
+                        private.read_bytes() if private.exists() else None
                     )
-                    try:
+                    if manifest.data_host_path and manifest.status != "discovered":
+                        self._require_managed_container(manifest)
+                        previous = self.docker.read_file(
+                            manifest.container_name, "/opt/data/.codex/auth.json"
+                        )
                         self.docker.write_file(
                             manifest.container_name,
                             "/opt/data/.codex/auth.json",
                             canonical.encode(),
                         )
-                    except Exception:
-                        for container_name, old_content in reversed(runtime_updates):
-                            if old_content is not None:
-                                try:
-                                    self.docker.write_file(
-                                        container_name,
-                                        "/opt/data/.codex/auth.json",
-                                        old_content,
-                                    )
-                                except Exception:
-                                    pass
-                        raise
-                    runtime_updates.append((manifest.container_name, previous))
-        self._atomic_write(
-            self.credentials_dir / "openai-codex.json",
-            canonical,
-            mode=0o600,
-        )
-        for agent_dir in agent_dirs:
-            self._copy_shared_codex_auth(agent_dir)
+                        runtime_updates.append((manifest.container_name, previous))
+            self._atomic_write(global_file, canonical, mode=0o600)
+            for agent_dir in agent_dirs:
+                self._copy_shared_codex_auth(agent_dir)
+        except Exception:
+            for container_name, old_content in reversed(runtime_updates):
+                try:
+                    if old_content is None:
+                        self.docker.delete_file(
+                            container_name, "/opt/data/.codex/auth.json"
+                        )
+                    else:
+                        self.docker.write_file(
+                            container_name,
+                            "/opt/data/.codex/auth.json",
+                            old_content,
+                        )
+                except Exception:
+                    pass
+            for path, old_content in file_snapshots.items():
+                try:
+                    if old_content is None:
+                        path.unlink(missing_ok=True)
+                    else:
+                        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                        self._atomic_write(
+                            path, old_content.decode("utf-8"), mode=0o600
+                        )
+                except Exception:
+                    pass
+            raise
         self._audit("credential.update", "shared:openai-codex")
         return {"provider": "openai-codex", "configured": True}
 

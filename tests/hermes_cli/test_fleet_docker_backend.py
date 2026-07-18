@@ -187,6 +187,62 @@ def test_read_file_rejects_member_over_limit():
         backend.read_file("hermes", "/opt/data/config.yaml")
 
 
+def test_read_file_rejects_compressed_tar():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w:gz") as archive:
+        content = b"safe"
+        member = tarfile.TarInfo("config.yaml")
+        member.size = len(content)
+        archive.addfile(member, io.BytesIO(content))
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=payload.getvalue())
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="uncompressed tar"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+def test_read_file_rejects_second_member_without_scanning_rest():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    payload = io.BytesIO()
+    with tarfile.open(fileobj=payload, mode="w") as archive:
+        for index in range(1000):
+            content = b"x"
+            member = tarfile.TarInfo(f"file-{index}")
+            member.size = 1
+            archive.addfile(member, io.BytesIO(content))
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=payload.getvalue())
+        ), base_url="http://docker",
+    ))
+    with pytest.raises(ValueError, match="exactly one"):
+        backend.read_file("hermes", "/opt/data/config.yaml")
+
+
+def test_delete_file_uses_fixed_exec_command():
+    from hermes_cli.fleet.docker_backend import DockerEngineBackend
+
+    requests = []
+    def handler(request):
+        requests.append(request)
+        if request.url.path == "/containers/hermes/exec":
+            return httpx.Response(201, json={"Id": "exec-id"})
+        if request.url.path == "/exec/exec-id/json":
+            return httpx.Response(200, json={"Running": False, "ExitCode": 0})
+        return httpx.Response(200)
+    backend = DockerEngineBackend(client=httpx.Client(
+        transport=httpx.MockTransport(handler), base_url="http://docker"
+    ))
+    backend.delete_file("hermes", "/opt/data/.codex/auth.json")
+    body = json.loads(requests[0].content)
+    assert body["Cmd"] == ["rm", "-f", "--", "/opt/data/.codex/auth.json"]
+
+
 @pytest.mark.parametrize("kind", [tarfile.SYMTYPE, tarfile.DIRTYPE])
 def test_read_file_rejects_non_regular_archive_member(kind):
     from hermes_cli.fleet.docker_backend import DockerEngineBackend

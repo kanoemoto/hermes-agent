@@ -71,6 +71,9 @@ class FakeDocker:
     def write_file(self, name: str, path: str, content: bytes) -> None:
         self.actions.append(("write_file", f"{name}:{path}:{content.decode()}"))
 
+    def delete_file(self, name: str, path: str) -> None:
+        self.actions.append(("delete_file", f"{name}:{path}"))
+
 
 @pytest.fixture
 def manager(tmp_path):
@@ -304,6 +307,40 @@ def test_codex_rotation_updates_managed_imported_external_runtime(manager, tmp_p
         and "rotated-secret" in target
         for action, target in docker.actions
     )
+
+
+def test_codex_rotation_global_failure_deletes_new_external_auth(
+    manager, tmp_path, monkeypatch
+):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    manifest = fleet._load_manifest(fleet.agents_dir / "research")
+    manifest.data_host_path = "/home/hermes/external"
+    fleet._write_manifest(fleet.agents_dir / "research", manifest)
+    real_read = docker.read_file
+    docker.read_file = lambda name, path: (
+        None if path.endswith("auth.json") else real_read(name, path)
+    )
+    source = tmp_path / "auth.json"
+    source.write_text(json.dumps({
+        "tokens": {"access_token": "new-secret", "refresh_token": "refresh"}
+    }))
+    real_atomic = fleet._atomic_write
+    monkeypatch.setattr(
+        fleet,
+        "_atomic_write",
+        lambda path, content, mode: (
+            (_ for _ in ()).throw(OSError("global write failed"))
+            if path == fleet.credentials_dir / "openai-codex.json"
+            else real_atomic(path, content, mode=mode)
+        ),
+    )
+
+    with pytest.raises(OSError, match="global write failed"):
+        fleet.import_codex_auth(source)
+
+    assert ("delete_file", "hermes-research:/opt/data/.codex/auth.json") in docker.actions
+    assert not (fleet.credentials_dir / "openai-codex.json").exists()
 
 
 def test_import_codex_auth_rejects_missing_refresh_token(manager, tmp_path):
