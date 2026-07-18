@@ -105,14 +105,7 @@ class FleetManager:
             self._write_manifest(agent_dir, manifest)
         except Exception:
             info = self.docker.inspect(container_name)
-            labels = (info or {}).get("labels") or {}
-            if (
-                container_created
-                or (
-                    labels.get(FLEET_LABEL) == "true"
-                    and labels.get(AGENT_ID_LABEL) == request.id
-                )
-            ):
+            if container_created or self._is_owned_container(info, request.id):
                 try:
                     self.docker.action(container_name, "remove")
                 except Exception:
@@ -192,11 +185,7 @@ class FleetManager:
                 manifest_persisted = True
             else:
                 current = self.docker.inspect(original_name)
-                current_labels = (current or {}).get("labels") or {}
-                if (
-                    current_labels.get(FLEET_LABEL) == "true"
-                    and current_labels.get(AGENT_ID_LABEL) == agent_id
-                ):
+                if self._is_owned_container(current, agent_id):
                     self.docker.action(original_name, "remove")
                 self.docker.rename(backup_name, original_name)
                 try:
@@ -271,7 +260,8 @@ class FleetManager:
             manifest.status = str(info.get("status") or "created")
             self._write_manifest(destination, manifest)
         except Exception:
-            if self.docker.inspect(manifest.container_name):
+            info = self.docker.inspect(manifest.container_name)
+            if self._is_owned_container(info, manifest.id):
                 try:
                     self.docker.action(manifest.container_name, "remove")
                 except Exception:
@@ -346,13 +336,17 @@ class FleetManager:
 
     def _require_managed_container(self, manifest: AgentManifest) -> dict[str, Any]:
         info = self.docker.inspect(manifest.container_name)
-        labels = (info or {}).get("labels") or {}
-        if (
-            labels.get(FLEET_LABEL) != "true"
-            or labels.get(AGENT_ID_LABEL) != manifest.id
-        ):
+        if not self._is_owned_container(info, manifest.id):
             raise PermissionError("container labels do not match Fleet manifest")
         return info
+
+    @staticmethod
+    def _is_owned_container(info: dict[str, Any] | None, agent_id: str) -> bool:
+        labels = (info or {}).get("labels") or {}
+        return (
+            labels.get(FLEET_LABEL) == "true"
+            and labels.get(AGENT_ID_LABEL) == agent_id
+        )
 
     def _reject_duplicate_token(self, token: str) -> None:
         for secrets_file in self.agents_dir.glob("*/secrets.env"):

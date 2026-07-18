@@ -162,6 +162,30 @@ def test_restore_failure_keeps_quarantine_retryable(manager, monkeypatch):
     assert "hermes-research" not in docker.containers
 
 
+def test_restore_failure_does_not_remove_same_name_unmanaged_container(manager):
+    fleet, docker = manager
+    fleet.create_agent(_request())
+    fleet.delete_agent("research")
+    docker.actions.clear()
+    unmanaged = {
+        "name": "hermes-research",
+        "status": "running",
+        "labels": {"com.docker.compose.project": "someone-else"},
+    }
+    docker.containers["hermes-research"] = unmanaged
+    docker.create = lambda *args, **kwargs: (_ for _ in ()).throw(
+        ValueError("container already exists")
+    )
+
+    with pytest.raises(ValueError, match="already exists"):
+        fleet.restore_agent("research")
+
+    assert docker.containers["hermes-research"] is unmanaged
+    assert ("remove", "hermes-research") not in docker.actions
+    assert not (fleet.agents_dir / "research").exists()
+    assert list(fleet.quarantine_dir.glob("*-research"))
+
+
 def test_audit_log_redacts_secrets(manager):
     fleet, _ = manager
     fleet.create_agent(_request())
