@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import time
 import uuid
 from pathlib import Path
 
@@ -31,6 +32,32 @@ def docker_inspect(names: tuple[str, ...]) -> dict[str, tuple[str, str] | None]:
             else None
         )
     return result
+
+
+def wait_for_gateway_process(container_name: str, timeout: float = 20.0) -> str:
+    deadline = time.monotonic() + timeout
+    last = ""
+    while time.monotonic() < deadline:
+        status = docker_inspect((container_name,))[container_name]
+        if status is None:
+            raise AssertionError(f"{container_name} disappeared before readiness")
+        if status[1] != "running":
+            raise AssertionError(
+                f"{container_name} exited before readiness (status={status[1]})"
+            )
+        probe = subprocess.run(
+            ["docker", "top", container_name, "-eo", "args"],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        last = probe.stdout
+        if probe.returncode == 0 and "gateway run" in last:
+            return last
+        time.sleep(0.25)
+    raise AssertionError(
+        f"{container_name} did not expose a gateway run process; last top={last!r}"
+    )
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -76,6 +103,7 @@ def fleet_runtime(tmp_path: Path):
             capture_output=True,
             text=True,
         )
+        assert docker_inspect((container_name,))[container_name] is None
 
 
 def test_isolated_agent_lifecycle_and_restore(
@@ -101,6 +129,10 @@ def test_isolated_agent_lifecycle_and_restore(
     assert created.id == agent_id
     assert created.status == "running"
     assert sentinel not in created.model_dump_json()
+    container_name = f"hermes-{agent_id}"
+    process_args = wait_for_gateway_process(container_name)
+    assert "gateway run" in process_args
+    assert docker_inspect((container_name,))[container_name][1] == "running"
 
     assert manager.lifecycle(agent_id, "stop").status == "exited"
     assert manager.lifecycle(agent_id, "start").status == "running"

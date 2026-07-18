@@ -40,6 +40,24 @@ $ git diff --check
 exit 0
 ```
 
+## Gateway readiness gate
+
+The Docker integration polls every 250 ms for at most 20 seconds, requires the
+exact randomized container to remain running, and requires process args to
+contain `gateway run`. Teardown asserts exact container absence.
+
+A fresh E2E image built successfully. The first run remained `running` by
+inspect, but `docker top <exact> -eo args` returned empty output through the
+bounded timeout. Exact cleanup succeeded; the E2E name query was empty.
+Protected IDs/statuses remained:
+
+```text
+hermes da9ef0dee97d7df3efbad5910367bab4c5490935e22e6518838ecb67ca4c756d running
+hermes-localbot d0dbd60b433c2c076da68230a06479fbf338ab32854052b28829692560ed7712 running
+```
+
+The parent runner owns follow-up readiness diagnosis and rerun.
+
 ## Helper image runtime semantics
 
 The maintenance helper now overrides the image with exact entrypoint
