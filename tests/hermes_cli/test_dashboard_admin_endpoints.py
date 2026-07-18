@@ -943,7 +943,14 @@ class TestUpdateCheckEndpoint:
     """
 
     @pytest.fixture(autouse=True)
-    def _setup(self, _isolate_hermes_home):
+    def _setup(self, _isolate_hermes_home, monkeypatch):
+        import hermes_cli.web_server as ws
+
+        monkeypatch.setattr(
+            ws,
+            "_dashboard_local_update_managed_externally",
+            lambda: False,
+        )
         self.client, _ = _client()
 
     def test_git_install_reports_behind_count(self, monkeypatch):

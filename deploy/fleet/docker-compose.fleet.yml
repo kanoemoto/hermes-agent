@@ -1,0 +1,31 @@
+services:
+  fleet-supervisor:
+    image: ai-agents/hermes:fleet-console-v1
+    container_name: hermes-fleet-supervisor
+    restart: unless-stopped
+    group_add:
+      - "${DOCKER_GID:-988}"
+    command: ["python", "-m", "hermes_cli.fleet.supervisor"]
+    environment:
+      HERMES_FLEET_ROOT: /fleet
+      HERMES_FLEET_HOST_ROOT: ${HOME}/.hermes-fleet
+      HERMES_FLEET_SOCKET: /run/hermes-fleet/supervisor.sock
+      HERMES_FLEET_CODEX_SOURCE: /shared-codex/auth.json
+      HERMES_FLEET_AGENT_IMAGE: ai-agents/hermes:fleet-console-v1
+      HERMES_FLEET_NETWORK: ai-agents_ai-agents-net
+      HERMES_GID: ${HERMES_GID:-1000}
+      HERMES_UID: ${HERMES_UID:-1000}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${HOME}/.hermes-fleet:/fleet
+      - ${HOME}/.codex:/shared-codex:ro
+      - ${HOME}/.hermes-fleet/runtime:/run/hermes-fleet
+
+  hermes:
+    image: ai-agents/hermes:fleet-console-v1
+    environment:
+      HERMES_FLEET_SOCKET: /run/hermes-fleet/supervisor.sock
+    volumes:
+      - ${HOME}/.hermes-fleet/runtime:/run/hermes-fleet
+    depends_on:
+      - fleet-supervisor
